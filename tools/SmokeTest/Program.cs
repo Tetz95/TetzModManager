@@ -249,5 +249,50 @@ using (InstallPlan plan3 = Installer.Plan(rules, mainSrc, Scanner.Scan(rules, P3
 }
 Check(M("t/main") is { Loads: true, InPreferences: false } && M("t/main").Manifest.Version == "1.1.0", "updating a mod loaded as a dependency adds no entry");
 
+// A new Nexus file that no longer carries some of its package's mods (RTM Asset Pack 6.7: one mod for 6.5's 56).
+string SrcMod(string root, string id, string version, string required = "")
+{
+	string dir = Path.Combine(root, id.Replace('/', '-'));
+	Directory.CreateDirectory(dir);
+	File.WriteAllText(Path.Combine(dir, "Info.json"), $$"""{ "identifier": "{{id}}", "name": "{{id[2..]}}", "version": "{{version}}", "dependencies": { "required": [{{string.Join(",", required.Split(';', StringSplitOptions.RemoveEmptyEntries).Select(x => $"\"{x}\""))}}] } }""");
+	return root;
+}
+PackageRecord ApplyFrom(string src, int? modId = null, int? fileId = null, bool remove = false)
+{
+	using InstallPlan plan = Installer.Plan(rules, src, Scanner.Scan(rules, P3(), st3), st3, modId, null, fileId);
+	Log($"[{Path.GetFileName(src)}] leftovers: {string.Join(", ", plan.Leftovers.Select(m => m.Key))}; replaces {plan.Replaces.Count}");
+	return Installer.Apply(rules, st3, plan, modId is int m && fileId is int f ? new NexusSource(m, f, Path.GetFileName(src), "2.0.0") : null, Log, remove);
+}
+string v1 = Path.Combine(data, "hub-v1");
+SrcMod(v1, "t/hub", "1.0.0", "t/part1;t/part2");
+SrcMod(v1, "t/part1", "1.0.0");
+SrcMod(v1, "t/part2", "1.0.0");
+PackageRecord hub = ApplyFrom(v1);
+hub.NexusModId = 4242; hub.NexusFileId = 1; hub.LatestFileId = 2; hub.LatestVersion = "2.0.0"; hub.LatestIsNewer = true;
+string v2 = Path.Combine(data, "hub-v2");
+SrcMod(v2, "t/hub", "2.0.0");
+SrcMod(v2, "t/new1", "2.0.0");
+SrcMod(v2, "t/new2", "2.0.0");
+using (InstallPlan look = Installer.Plan(rules, v2, Scanner.Scan(rules, P3(), st3), st3, 4242, null, 2))
+{
+	Check(look.Package == null && look.Replaces.SequenceEqual([hub]) && look.Leftovers.Select(m => m.Key).Order().SequenceEqual(["t/part1", "t/part2"]),
+		"a newer Nexus file that matches the package badly still replaces it, and lists the mods it no longer carries");
+}
+ApplyFrom(v2, 4242, 2, remove: true);
+ScanResult afterHub = Scanner.Scan(rules, P3(), st3);
+Check(!afterHub.Mods.Any(m => m.Key is "t/part1" or "t/part2") && P3().Find("t/part1") == null && !Installer.HasPrevious("t/part1")
+	&& !st3.Packages.Contains(hub) && st3.Packages.Count(p => p.NexusModId == 4242) == 1 && M("t/hub").Manifest.Version == "2.0.0",
+	"Yes: the leftovers are uninstalled (no rollback copy: archived), the old package is gone");
+string w1 = Path.Combine(data, "duo-v1");
+SrcMod(w1, "t/duo-a", "1.0.0");
+SrcMod(w1, "t/duo-b", "1.0.0");
+PackageRecord duo = ApplyFrom(w1);
+string w2 = Path.Combine(data, "duo-v2");
+SrcMod(w2, "t/duo-a", "2.0.0");
+ApplyFrom(w2, remove: false);
+Check(M("t/duo-b") is { Manifest.Version: "1.0.0" } && duo.Members.SequenceEqual(["t/duo-a"])
+	&& st3.Packages.Any(p => p.Source == "kept" && p.Members.SequenceEqual(["t/duo-b"]) && p.NexusModId == null),
+	"No: an update's leftover stays installed, as an unlinked package of its own");
+
 Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
 return failures;

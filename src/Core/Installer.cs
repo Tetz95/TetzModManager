@@ -60,6 +60,16 @@ public sealed class InstallPlan : IDisposable
 	public bool NamedAfterArchive { get; set; }
 	/// <summary>The archive's name without its version or Nexus download suffix; the Nexus page name for downloads.</summary>
 	public string ArchiveName { get; set; } = "";
+	/// <summary>
+	/// Other installed packages this Nexus file replaces: the update check found it as their newer file, and it carries
+	/// one of their mods (RTM Asset Pack 6.7, one mod, replacing 6.5's 56). Removed once it's installed.
+	/// </summary>
+	public List<PackageRecord> Replaces { get; } = [];
+	/// <summary>
+	/// Mods of the package this one updates, or of those it replaces, that the new file no longer carries (and no other
+	/// package does): uninstalled with the install, or kept as a package of their own (Apply's removeLeftovers).
+	/// </summary>
+	public List<InstalledMod> Leftovers { get; } = [];
 
 	public void Dispose()
 	{
@@ -76,7 +86,8 @@ public sealed record NexusSource(int ModId, int FileId, string FileName, string?
 public static class Installer
 {
 	/// <summary>Extracts the archive (or takes the folder) and works out every mod in it and what installing does.</summary>
-	public static InstallPlan Plan(Settings settings, string source, ScanResult installed, StateStore state, int? nexusModId = null, string? displayName = null)
+	public static InstallPlan Plan(Settings settings, string source, ScanResult installed, StateStore state, int? nexusModId = null, string? displayName = null,
+		int? nexusFileId = null)
 	{
 		bool isFolder = Directory.Exists(source);
 		string extract = isFolder ? source : Path.Combine(Settings.WorkDir, Guid.NewGuid().ToString("N")[..12]);
@@ -103,6 +114,7 @@ public static class Installer
 			{
 				PlanOverlays(plan, installed);
 			}
+			FindLeftovers(plan, installed, state, nexusModId, nexusFileId);
 			string archiveName = displayName ?? CleanName(Path.GetFileNameWithoutExtension(source.TrimEnd('\\', '/')));
 			plan.ArchiveName = archiveName;
 			plan.NamedAfterArchive = plan.Mods.Count(p => p.Action != PlanAction.Blocked) > 1
@@ -125,6 +137,36 @@ public static class Installer
 			throw new InvalidDataException($"Nothing to install in {Path.GetFileName(source.TrimEnd('\\', '/'))}: no folder with an Info.json, and no top folder named like an installed mod's folder.");
 		}
 		return plan;
+	}
+
+	private static void FindLeftovers(InstallPlan plan, ScanResult installed, StateStore state, int? nexusModId, int? nexusFileId)
+	{
+		HashSet<string> incoming = new(plan.Mods.Select(m => m.Manifest.Key), StringComparer.OrdinalIgnoreCase);
+		if (incoming.Count == 0)
+		{
+			return;
+		}
+		if (nexusModId != null && nexusFileId != null)
+		{
+			plan.Replaces.AddRange(state.Packages.Where(p => p != plan.Package && !p.IsAddOn && p.NexusModId == nexusModId
+				&& p.NexusFileId != nexusFileId && p.LatestFileId == nexusFileId && p.LatestIsNewer == true && p.Members.Any(incoming.Contains)));
+		}
+		List<PackageRecord> old = [.. plan.Replaces];
+		if (plan.Package != null)
+		{
+			old.Add(plan.Package);
+		}
+		foreach (string key in old.SelectMany(p => p.Members).Distinct(StringComparer.OrdinalIgnoreCase))
+		{
+			if (incoming.Contains(key) || state.WithMember(key).Any(p => !old.Contains(p)))
+			{
+				continue;
+			}
+			if (installed.Mods.FirstOrDefault(m => string.Equals(m.Key, key, StringComparison.OrdinalIgnoreCase)) is InstalledMod mod)
+			{
+				plan.Leftovers.Add(mod);
+			}
+		}
 	}
 
 	/// <summary>
@@ -300,7 +342,7 @@ public static class Installer
 	/// Preferences.json gets the version (or a new enabled entry); add-on files go into their mods' folders; other
 	/// packages' add-ons for a replaced mod are put back; the package is recorded and its archive filed.
 	/// </summary>
-	public static PackageRecord Apply(Settings settings, StateStore state, InstallPlan plan, NexusSource? nexus, Action<string> log)
+	public static PackageRecord Apply(Settings settings, StateStore state, InstallPlan plan, NexusSource? nexus, Action<string> log, bool removeLeftovers = false)
 	{
 		Game.EnsureClosed(settings);
 		Preferences prefs = Preferences.Load(settings.PreferencesPath);
@@ -338,6 +380,8 @@ public static class Installer
 			CopyFiles(o.Source, o.Target.Folder, o.Files);
 			log($"  Added {o.Files.Count} files to {o.Target.Manifest.Name} (\"{o.Target.FolderName}\")");
 		}
+
+		List<InstalledMod> gone = Leftovers(state, plan, prefs, removeLeftovers, log);
 
 		PackageRecord rec = plan.Package ?? new PackageRecord();
 		if (plan.Package == null)
@@ -388,12 +432,63 @@ public static class Installer
 		}
 
 		ReapplyAddOns(state, rec, replaced, plan, log);
-		KeepRequired(settings, state, prefs, before, [], log);
+		KeepRequired(settings, state, prefs, before, gone, log);
 		prefs.Save();
 		string archived = ModArchive.Store(settings, state, rec, plan, nexus?.FileName);
 		log($"  archive: {archived}");
 		state.Save();
 		return rec;
+	}
+
+	// The mods the new file no longer carries: uninstalled (no rollback copy when their package's archive is in the mod
+	// archive, as Uninstall), or kept as a package of their own, unlinked from Nexus so no update is offered for it. The
+	// packages the file replaces go either way.
+	private static List<InstalledMod> Leftovers(StateStore state, InstallPlan plan, Preferences prefs, bool remove, Action<string> log)
+	{
+		List<InstalledMod> gone = [];
+		List<PackageRecord> old = [.. plan.Replaces];
+		if (plan.Package != null)
+		{
+			old.Add(plan.Package);
+		}
+		HashSet<string> written = new(plan.Mods.Where(m => m.Copies).Select(m => Path.GetFullPath(m.Target)), StringComparer.OrdinalIgnoreCase);
+		List<InstalledMod> left = plan.Leftovers.Where(m => Directory.Exists(m.Folder) && !written.Contains(Path.GetFullPath(m.Folder))).ToList();
+		if (left.Count > 0 && remove)
+		{
+			foreach (InstalledMod mod in left)
+			{
+				bool archived = old.Any(p => p.Members.Contains(mod.Key, StringComparer.OrdinalIgnoreCase) && p.Archive is string a && File.Exists(a));
+				KeepPrevious(mod.Folder, mod.Key);
+				if (archived)
+				{
+					Files.TryDeleteDirectory(PreviousPath(mod.Key));
+				}
+				if (mod.Manifest.Identifier is string id)
+				{
+					prefs.Remove(id);
+				}
+				log($"  Uninstalled {mod.Manifest.Name} {mod.Manifest.Version} (\"{mod.FolderName}\"): not in the new file" + (archived ? "" : ", a copy kept (no archive of it)"));
+				gone.Add(mod);
+			}
+		}
+		else if (left.Count > 0)
+		{
+			PackageRecord from = old[0];
+			state.Packages.Add(new PackageRecord
+			{
+				Members = left.Select(m => m.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+				Source = "kept",
+				SourceName = from.SourceName,
+				InstalledAt = from.InstalledAt,
+			});
+			log($"  Kept {left.Count} mods the new file doesn't carry, as a package of their own");
+		}
+		foreach (PackageRecord r in plan.Replaces)
+		{
+			state.Packages.Remove(r);
+			log($"  Replaces the package installed from {r.SourceName ?? r.NexusFileName ?? "an earlier file"}");
+		}
+		return gone;
 	}
 
 	/// <summary>Other packages' add-on files for mods that were just replaced, copied in again from their archives.</summary>

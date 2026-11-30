@@ -47,6 +47,10 @@ handler that was there before, and "Give Nexus links back" restores it).
   - an installed mod is replaced in its own folder; a new one gets the archive's folder name;
   - a mod with the same version but newer files (test builds often keep their version) counts as an update;
   - each replaced folder is kept for **Roll back** (one earlier version per mod);
+  - when a new file no longer carries some of the mods of the package it updates or replaces (a pack merged into one
+    mod, a car dropped from a pack), it lists them and asks: uninstall them, keep them as a package of their own, or
+    cancel. A Nexus file the update check offered for a package replaces that package even when its mods look
+    different;
   - Preferences.json gets the new version, or a new enabled entry (none for a mod that loads because another requires
     it: see below). Everything else in the file is written back as it
     was; the last 20 versions of the file are kept in `%APPDATA%\TetzModManager\preferences-backups`;

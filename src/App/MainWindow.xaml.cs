@@ -589,7 +589,7 @@ public partial class MainWindow : Window
 	private async Task Install(string path, NexusSource? nexus, bool separate = false)
 	{
 		ScanResult installed = Scanner.Scan(_settings, null, _state);
-		InstallPlan plan = await Task.Run(() => Installer.Plan(_settings, path, installed, _state, nexus?.ModId, nexus?.DisplayName));
+		InstallPlan plan = await Task.Run(() => Installer.Plan(_settings, path, installed, _state, nexus?.ModId, nexus?.DisplayName, nexus?.FileId));
 		if (separate)
 		{
 			try
@@ -635,15 +635,42 @@ public partial class MainWindow : Window
 			{
 				lines.Add($"• {o.Files.Count} add-on files into {o.Target.Manifest.Name} (\"{o.Target.FolderName}\"), put back whenever that mod is reinstalled");
 			}
-			string header = plan.Package != null ? $"Updates the installed package \"{_scan.Packages.FirstOrDefault(p => p.Record == plan.Package)?.Name ?? plan.Name}\"" : $"New package \"{plan.Name}\"";
-			if (ask && MessageBox.Show(this, $"{Path.GetFileName(path.TrimEnd('\\'))}\n{header}:\n\n{string.Join("\n", lines)}\n\nGo ahead?",
+			string PackageName(PackageRecord r) => _scan.Packages.FirstOrDefault(p => p.Record == r)?.Name ?? r.SourceName ?? "?";
+			string header = plan.Package != null ? $"Updates the installed package \"{_scan.Packages.FirstOrDefault(p => p.Record == plan.Package)?.Name ?? plan.Name}\""
+				: plan.Replaces.Count > 0 ? $"Replaces the installed package {string.Join(", ", plan.Replaces.Select(r => $"\"{PackageName(r)}\""))}"
+				: $"New package \"{plan.Name}\"";
+			string file = Path.GetFileName(path.TrimEnd('\\'));
+			bool removeLeftovers = false;
+			if (plan.Leftovers.Count > 0)
+			{
+				// An update that no longer carries some of its package's mods (RTM 6.7 merged 55 packs into one): left
+				// alone, they'd stay installed and enabled beside the new file.
+				lines.Add("");
+				lines.Add($"The new file no longer carries {plan.Leftovers.Count} of the installed mods:");
+				lines.AddRange(plan.Leftovers.Take(12).Select(m => $"    {m.Manifest.Name} {m.Manifest.Version} (\"{m.FolderName}\")"));
+				if (plan.Leftovers.Count > 12)
+				{
+					lines.Add($"    and {plan.Leftovers.Count - 12} more");
+				}
+				MessageBoxResult answer = MessageBox.Show(this, $"{file}\n{header}:\n\n{string.Join("\n", lines)}\n\n"
+					+ "Yes: install it and uninstall those (their archive stays in the archive folder).\n"
+					+ "No: install it and keep those, as a package of their own.\nCancel: don't install.",
+					"Install", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+				if (answer is MessageBoxResult.Cancel or MessageBoxResult.None)
+				{
+					Log($"Not installed: {file}");
+					return;
+				}
+				removeLeftovers = answer == MessageBoxResult.Yes;
+			}
+			else if (ask && MessageBox.Show(this, $"{file}\n{header}:\n\n{string.Join("\n", lines)}\n\nGo ahead?",
 				"Install", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
 			{
-				Log($"Not installed: {Path.GetFileName(path.TrimEnd('\\'))}");
+				Log($"Not installed: {file}");
 				return;
 			}
-			Log($"{Path.GetFileName(path.TrimEnd('\\'))}: {header}");
-			await Task.Run(() => Installer.Apply(_settings, _state, plan, nexus, Log));
+			Log($"{file}: {header}");
+			await Task.Run(() => Installer.Apply(_settings, _state, plan, nexus, Log, removeLeftovers));
 		}
 		finally
 		{
