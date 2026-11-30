@@ -53,6 +53,9 @@ handler that was there before, and "Give Nexus links back" restores it).
   - nothing is changed while Railroader runs; it asks first for an older version, a blocked folder or an add-on.
 - **Archive**: each package's archive is copied to the archive folder (a folder install is zipped); the package's
   previous archive is deleted, so there is one per package.
+- **Uninstall** removes a package's mods and their Preferences.json entries. Its archive stays in the archive folder
+  (install it from there to get it back), so no rollback copy is kept; a package installed before the archive folder
+  existed (no archive) keeps one.
 - **Check for updates** matches each package to its Nexus file and finds that file's newest version. It needs no API
   key. **Update** downloads and installs it (with a key; without one it opens the Nexus page). The check also runs by
   itself when the manager opens (if the last one is more than an hour old) and every 6 hours while it's open

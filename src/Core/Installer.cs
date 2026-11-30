@@ -471,7 +471,8 @@ public static class Installer
 	public static bool HasPrevious(string key) => Directory.Exists(PreviousPath(key));
 
 	/// <summary>
-	/// Uninstalls a package: its own mods move out of Mods (kept for rollback) and leave Preferences.json; libraries
+	/// Uninstalls a package: its own mods leave Mods (deleted when the package's archive is in the mod archive, else kept
+	/// as before) and Preferences.json, along with any older copy kept for rollback; libraries
 	/// another installed package carries stay; its add-on files are deleted. The archive stays.
 	/// </summary>
 	public static void Uninstall(Settings settings, StateStore state, InstalledPackage package, Action<string> log)
@@ -479,14 +480,26 @@ public static class Installer
 		Game.EnsureClosed(settings);
 		Preferences prefs = Preferences.Load(settings.PreferencesPath);
 		ScanResult before = Scanner.Scan(settings, prefs, state);
+		// Roll back works only on an installed package, so a copy kept at uninstall was never used, and with the package's
+		// archive in the mod archive it was a second copy of it (an uninstalled RTM Asset Pack left 6 GB of them). Without
+		// an archive (installed before the mod archive), the copy is all there is: it's kept.
+		bool archived = package.Record?.Archive is string archive && File.Exists(archive);
 		foreach (InstalledMod mod in package.Own)
 		{
 			KeepPrevious(mod.Folder, mod.Key);
+			if (archived)
+			{
+				Files.TryDeleteDirectory(PreviousPath(mod.Key));
+			}
 			if (mod.Manifest.Identifier is string id)
 			{
 				prefs.Remove(id);
 			}
-			log($"Uninstalled {mod.Manifest.Name} {mod.Manifest.Version} (\"{mod.FolderName}\")");
+			log($"Uninstalled {mod.Manifest.Name} {mod.Manifest.Version} (\"{mod.FolderName}\")" + (archived ? "" : ", a copy kept (no archive of it)"));
+		}
+		if (archived)
+		{
+			log($"  its archive stays: {package.Record!.Archive}");
 		}
 		foreach (InstalledMod mod in package.Members.Where(m => package.Shared.Contains(m.Key)))
 		{

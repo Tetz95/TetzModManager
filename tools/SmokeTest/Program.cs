@@ -94,8 +94,10 @@ string newest = Versions.Compare(bundled, scriptsBefore) > 0 ? bundled : scripts
 Check(s2.Mods.First(m => m.FolderName == "GP38Scripts").Manifest.Version == newest,
 	$"GP38Scripts ends at the newer copy ({scriptsBefore} installed, {bundled} in SD38-2 -> {newest})");
 Check(s2.Packages.Count(p => p.Shared.Count > 0) == 2, "GP38Scripts is shared by both BMAN packages");
+string sd38Key = s2.Mods.First(m => m.FolderName == "SD382").Key;
 Installer.Uninstall(fake, st, s2.Packages.First(p => p.Record == sd38), Log);
 s2 = Now();
+Check(!Installer.HasPrevious(sd38Key) && File.Exists(sd38.Archive), "uninstalling an archived package keeps no rollback copy (its archive stays)");
 Check(s2.Mods.Any(m => m.FolderName == "GP38Scripts") && !s2.Mods.Any(m => m.FolderName == "SD382"), "uninstalling SD38-2 keeps GP38Scripts (GP38 still uses it)");
 
 // LIRR GT-1: two mods two levels down become two top folders.
