@@ -62,7 +62,8 @@ handler that was there before, and "Give Nexus links back" restores it).
 - **Uninstall** removes a package's mods and their Preferences.json entries. Its archive stays in the archive folder
   (install it from there to get it back), so no rollback copy is kept; a package installed before the archive folder
   existed (no archive) keeps one.
-- **Check for updates** matches each package to its Nexus file and finds that file's newest version. It needs no API
+- **Check for updates** matches each package to its Nexus file and finds that file's newest version. Legacy (2025.1) files
+  are never offered: uploaded before 2026.1, or named or numbered "Legacy" or "2025.1". A hidden page offers nothing. It needs no API
   key. **Update** downloads and installs it (with a key; without one it opens the Nexus page). The check also runs by
   itself when the manager opens (if the last one is more than an hour old) and every 6 hours while it's open
   (Settings); nothing installs until you press Update or Update all.

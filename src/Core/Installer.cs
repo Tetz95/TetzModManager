@@ -460,9 +460,12 @@ public static class Installer
 		}
 		else
 		{
-			// A local archive: the Nexus page stays linked, but which file it is isn't known.
+			// A local archive: the Nexus page stays linked, but which file it is isn't known, and an earlier check's newest
+			// file may be older than it: no update is offered until the next check has looked again.
 			rec.NexusFileId = null;
 			rec.InstalledNexusVersion = null;
+			rec.LatestVersion = null;
+			rec.LatestFileId = null;
 		}
 
 		ReapplyAddOns(state, rec, replaced, plan, log);

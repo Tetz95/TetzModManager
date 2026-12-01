@@ -217,6 +217,20 @@ public sealed class NexusPublicClient : IDisposable
 /// <summary>Update checks: from the installed file to the newest one in its group (the versions of one download).</summary>
 public static class Updates
 {
+	/// <summary>No Railroader 0.6 (2026.1) mod was uploaded before this: older files are Legacy (2025.1) builds.</summary>
+	private static readonly long First2026Upload = new DateTimeOffset(2026, 10, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+
+	/// <summary>
+	/// A Legacy (2025.1) file, which 0.6 doesn't load: uploaded before 2026.1, or named or numbered as one ("Legacy",
+	/// "2025.1"). Never offered as an update (Freeman's SW1500 page offered its June Legacy 1.8 over his 0.6 test build).
+	/// </summary>
+	public static bool IsLegacy(NexusFile f) =>
+		(f.Uploaded > 0 && f.Uploaded < First2026Upload)
+		|| SaysLegacy(f.Name) || SaysLegacy(f.Version) || SaysLegacy(f.FileName);
+
+	private static bool SaysLegacy(string? s) =>
+		s != null && (s.Contains("legacy", StringComparison.OrdinalIgnoreCase) || s.Contains("2025.1", StringComparison.Ordinal));
+
 	/// <summary>Zip times carry no time zone: a build is "newer" only by more than this.</summary>
 	private static readonly TimeSpan LocalBuildSlack = TimeSpan.FromDays(1);
 
@@ -231,11 +245,21 @@ public static class Updates
 			List<NexusFile> files;
 			try
 			{
-				files = nexus.Files(g.Key);
+				files = nexus.Files(g.Key).Where(f => !IsLegacy(f)).ToList();
 			}
 			catch (HttpRequestException e)
 			{
 				log($"Nexus {g.Key}: {e.Message}");
+				if (e is not NexusLimitException && e.Message.StartsWith("mod not available", StringComparison.Ordinal))
+				{
+					// A hidden or removed page offers nothing to download: an earlier check's newest file isn't an update.
+					foreach (InstalledPackage p in g)
+					{
+						p.Record!.LatestVersion = null;
+						p.Record.LatestFileId = null;
+						p.Record.LatestIsNewer = null;
+					}
+				}
 				continue;
 			}
 			foreach (InstalledPackage p in g)

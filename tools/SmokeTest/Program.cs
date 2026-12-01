@@ -301,6 +301,13 @@ Check(M("t/duo-c") is { Manifest.Version: "1.0.0" } && duo.Members.OrderBy(k => 
 	&& st3.Packages.Any(p => p.Source == "kept" && p.Members.SequenceEqual(["t/duo-c"]) && p.NexusModId == null),
 	"No: an update's leftover stays installed, as an unlinked package of its own");
 
+// Legacy files are never updates: by upload date (before 2026.1) or by name/version.
+long Unix(int y, int m, int d) => new DateTimeOffset(y, m, d, 0, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+Check(Updates.IsLegacy(new NexusFile(6122, "EMD SW1500", "1.8", "MAIN", "EMD SW1500-1153-1-8.zip", Unix(2026, 6, 12), true))
+	&& Updates.IsLegacy(new NexusFile(8648, "Tetz's Diesel Traction (Legacy 2025.1)", "1.1.2", "OPTIONAL", "x.zip", Unix(2026, 11, 7), false))
+	&& !Updates.IsLegacy(new NexusFile(10029, "Tetz's Locomotive Traction", "2.12.1", "MAIN", "y.zip", Unix(2026, 11, 30), true)),
+	"Legacy files (before 2026.1, or named Legacy/2025.1) are told apart from 0.6 files");
+
 // A zip with only some of a package's mods (a per-pack zip of Freeman's test pack): updated inside that package.
 string trio = Path.Combine(data, "trio-v1");
 SrcMod(trio, "t/trio-a", "1.0.0");
