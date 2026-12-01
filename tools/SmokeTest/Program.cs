@@ -45,7 +45,10 @@ Check(scan.Packages.Any(p => p.Members.Any(m => m.FolderName == "ld-gp38")) && s
 	&& scan.Packages.First(p => p.Members.Any(m => m.FolderName == "ld-gp38")) != scan.Packages.First(p => p.Members.Any(m => m.FolderName == "ld-gp40")),
 	"BMAN's GP38 and GP40 packs stay two packages (they share GP38Scripts and the Blomberg trucks)");
 InstalledPackage? gp60 = scan.Packages.FirstOrDefault(p => p.Members.Any(m => m.FolderName == "gp60"));
-Check(gp60?.Members.Count == 3, $"Freeman's GP60 pack is one package of 3 ({gp60?.Name})");
+// One package of 3 from his whole test pack; once the archive folder holds per-pack zips (gp60.zip, from 2026-11-30), one
+// package per pack.
+bool perPack = File.Exists(Path.Combine(vortex, "gp60.zip"));
+Check(perPack ? gp60?.Members.Count == 1 : gp60?.Members.Count == 3, $"Freeman's GP60 pack is {(perPack ? "its own package (per-pack zip)" : "one package of 3")} ({gp60?.Name})");
 
 if (online)
 {
@@ -283,16 +286,40 @@ ScanResult afterHub = Scanner.Scan(rules, P3(), st3);
 Check(!afterHub.Mods.Any(m => m.Key is "t/part1" or "t/part2") && P3().Find("t/part1") == null && !Installer.HasPrevious("t/part1")
 	&& !st3.Packages.Contains(hub) && st3.Packages.Count(p => p.NexusModId == 4242) == 1 && M("t/hub").Manifest.Version == "2.0.0",
 	"Yes: the leftovers are uninstalled (no rollback copy: archived), the old package is gone");
+// An update that drops one mod and brings another (not a part of the package: it carries a mod the package hasn't).
 string w1 = Path.Combine(data, "duo-v1");
 SrcMod(w1, "t/duo-a", "1.0.0");
 SrcMod(w1, "t/duo-b", "1.0.0");
+SrcMod(w1, "t/duo-c", "1.0.0");
 PackageRecord duo = ApplyFrom(w1);
 string w2 = Path.Combine(data, "duo-v2");
 SrcMod(w2, "t/duo-a", "2.0.0");
+SrcMod(w2, "t/duo-b", "2.0.0");
+SrcMod(w2, "t/duo-d", "2.0.0");
 ApplyFrom(w2, remove: false);
-Check(M("t/duo-b") is { Manifest.Version: "1.0.0" } && duo.Members.SequenceEqual(["t/duo-a"])
-	&& st3.Packages.Any(p => p.Source == "kept" && p.Members.SequenceEqual(["t/duo-b"]) && p.NexusModId == null),
+Check(M("t/duo-c") is { Manifest.Version: "1.0.0" } && duo.Members.OrderBy(k => k).SequenceEqual(["t/duo-a", "t/duo-b", "t/duo-d"])
+	&& st3.Packages.Any(p => p.Source == "kept" && p.Members.SequenceEqual(["t/duo-c"]) && p.NexusModId == null),
 	"No: an update's leftover stays installed, as an unlinked package of its own");
+
+// A zip with only some of a package's mods (a per-pack zip of Freeman's test pack): updated inside that package.
+string trio = Path.Combine(data, "trio-v1");
+SrcMod(trio, "t/trio-a", "1.0.0");
+SrcMod(trio, "t/trio-b", "1.0.0");
+SrcMod(trio, "t/trio-c", "1.0.0");
+PackageRecord trioPack = ApplyFrom(trio);
+string trioArchive = trioPack.Archive!;
+string partB = Path.Combine(data, "trio-b-v2");
+SrcMod(partB, "t/trio-b", "2.0.0");
+int packagesBefore = st3.Packages.Count;
+using (InstallPlan look = Installer.Plan(rules, partB, Scanner.Scan(rules, P3(), st3), st3))
+{
+	Check(look.UpdatesPart && look.Package == trioPack && look.Leftovers.Count == 0, "a file with one of a package's three mods updates part of that package, no leftovers");
+}
+ApplyFrom(partB);
+Check(st3.Packages.Count == packagesBefore && trioPack.Members.Count == 3 && M("t/trio-b").Manifest.Version == "2.0.0"
+	&& M("t/trio-a").Manifest.Version == "1.0.0" && M("t/trio-c").Manifest.Version == "1.0.0"
+	&& trioPack.Archive == trioArchive && File.Exists(trioArchive),
+	"the part is updated in the package, which keeps its other mods and its archive");
 
 Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
 return failures;

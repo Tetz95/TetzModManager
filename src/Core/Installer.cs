@@ -70,6 +70,12 @@ public sealed class InstallPlan : IDisposable
 	/// package does): uninstalled with the install, or kept as a package of their own (Apply's removeLeftovers).
 	/// </summary>
 	public List<InstalledMod> Leftovers { get; } = [];
+	/// <summary>
+	/// The file carries only some of its package's mods (a per-pack zip made from a multi-pack download, e.g. Freeman's
+	/// GP60 out of his test pack): they're updated inside that package, which keeps its other mods and its archive (the
+	/// zip is filed beside it). Never for a Nexus file: one with fewer mods than its package is a new version of it.
+	/// </summary>
+	public bool UpdatesPart { get; set; }
 
 	public void Dispose()
 	{
@@ -114,6 +120,10 @@ public static class Installer
 			{
 				PlanOverlays(plan, installed);
 			}
+			if (nexusFileId == null)
+			{
+				FindWholePackage(plan, found.Select(f => f.Manifest.Key).ToList(), state);
+			}
 			FindLeftovers(plan, installed, state, nexusModId, nexusFileId);
 			string archiveName = displayName ?? CleanName(Path.GetFileNameWithoutExtension(source.TrimEnd('\\', '/')));
 			plan.ArchiveName = archiveName;
@@ -139,8 +149,31 @@ public static class Installer
 		return plan;
 	}
 
+	// A file whose mods are all members of one bigger package updates them in it. The smallest such package wins; one the
+	// match already chose must be it (a package of exactly these mods is matched as before).
+	private static void FindWholePackage(InstallPlan plan, List<string> keys, StateStore state)
+	{
+		if (keys.Count == 0)
+		{
+			return;
+		}
+		PackageRecord? whole = state.Packages
+			.Where(p => p.Members.Count > keys.Count && keys.All(k => p.Members.Contains(k, StringComparer.OrdinalIgnoreCase)))
+			.OrderBy(p => p.Members.Count)
+			.FirstOrDefault();
+		if (whole != null && (plan.Package == null || plan.Package == whole))
+		{
+			plan.Package = whole;
+			plan.UpdatesPart = true;
+		}
+	}
+
 	private static void FindLeftovers(InstallPlan plan, ScanResult installed, StateStore state, int? nexusModId, int? nexusFileId)
 	{
+		if (plan.UpdatesPart)
+		{
+			return;   // the package keeps the mods this file doesn't carry
+		}
 		HashSet<string> incoming = new(plan.Mods.Select(m => m.Manifest.Key), StringComparer.OrdinalIgnoreCase);
 		if (incoming.Count == 0)
 		{
@@ -388,7 +421,8 @@ public static class Installer
 		{
 			state.Packages.Add(rec);
 		}
-		rec.Members = plan.Mods.Where(p => p.Action != PlanAction.Blocked).Select(p => p.Manifest.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+		List<string> inFile = plan.Mods.Where(p => p.Action != PlanAction.Blocked).Select(p => p.Manifest.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+		rec.Members = plan.UpdatesPart ? rec.Members.Union(inFile, StringComparer.OrdinalIgnoreCase).ToList() : inFile;
 		rec.Overlays = plan.Overlays.ToDictionary(o => o.Target.Key, o => o.Files, StringComparer.OrdinalIgnoreCase);
 		rec.Name = rec.IsAddOn || plan.NamedAfterArchive ? plan.Name : null;
 		rec.Source = nexus != null ? "nxm" : plan.IsFolder ? "folder" : "zip";
@@ -434,7 +468,7 @@ public static class Installer
 		ReapplyAddOns(state, rec, replaced, plan, log);
 		KeepRequired(settings, state, prefs, before, gone, log);
 		prefs.Save();
-		string archived = ModArchive.Store(settings, state, rec, plan, nexus?.FileName);
+		string archived = plan.UpdatesPart ? ModArchive.StoreBeside(settings, state, rec, plan) : ModArchive.Store(settings, state, rec, plan, nexus?.FileName);
 		log($"  archive: {archived}");
 		state.Save();
 		return rec;
@@ -777,6 +811,33 @@ public static class ModArchive
 			File.Copy(plan.SourcePath, dest, true);
 		}
 		Replace(state, rec, dest);
+		return dest;
+	}
+
+	/// <summary>
+	/// A partial update's file (InstallPlan.UpdatesPart): copied into the archive folder beside the package's own archive,
+	/// which stays the package's (it holds the mods this file doesn't). Never over an archive a package uses.
+	/// </summary>
+	public static string StoreBeside(Settings settings, StateStore state, PackageRecord rec, InstallPlan plan)
+	{
+		Directory.CreateDirectory(settings.ArchiveDir);
+		string fileName = plan.IsFolder
+			? Safe($"{plan.Name} {plan.Mods.FirstOrDefault()?.Manifest.Version}".Trim()) + ".zip"
+			: Path.GetFileName(plan.SourcePath);
+		string dest = Path.Combine(settings.ArchiveDir, fileName);
+		for (int n = 2; state.Packages.Any(p => string.Equals(p.Archive, dest, StringComparison.OrdinalIgnoreCase)); n++)
+		{
+			dest = Path.Combine(settings.ArchiveDir, $"{Path.GetFileNameWithoutExtension(fileName)} ({n}){Path.GetExtension(fileName)}");
+		}
+		if (plan.IsFolder)
+		{
+			File.Delete(dest);
+			ZipFile.CreateFromDirectory(plan.SourcePath, dest, CompressionLevel.Optimal, includeBaseDirectory: true);
+		}
+		else if (!string.Equals(Path.GetFullPath(plan.SourcePath), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+		{
+			File.Copy(plan.SourcePath, dest, true);
+		}
 		return dest;
 	}
 

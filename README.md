@@ -51,6 +51,8 @@ handler that was there before, and "Give Nexus links back" restores it).
     mod, a car dropped from a pack), it lists them and asks: uninstall them, keep them as a package of their own, or
     cancel. A Nexus file the update check offered for a package replaces that package even when its mods look
     different;
+  - an archive or folder with only some of a package's mods (a per-pack zip made from a multi-pack download) updates
+    them inside that package: it keeps its other mods and its archive, and the zip is filed beside it;
   - Preferences.json gets the new version, or a new enabled entry (none for a mod that loads because another requires
     it: see below). Everything else in the file is written back as it
     was; the last 20 versions of the file are kept in `%APPDATA%\TetzModManager\preferences-backups`;

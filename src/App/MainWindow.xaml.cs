@@ -636,7 +636,7 @@ public partial class MainWindow : Window
 				lines.Add($"• {o.Files.Count} add-on files into {o.Target.Manifest.Name} (\"{o.Target.FolderName}\"), put back whenever that mod is reinstalled");
 			}
 			string PackageName(PackageRecord r) => _scan.Packages.FirstOrDefault(p => p.Record == r)?.Name ?? r.SourceName ?? "?";
-			string header = plan.Package != null ? $"Updates the installed package \"{_scan.Packages.FirstOrDefault(p => p.Record == plan.Package)?.Name ?? plan.Name}\""
+			string header = plan.Package != null ? $"Updates {(plan.UpdatesPart ? "part of " : "")}the installed package \"{_scan.Packages.FirstOrDefault(p => p.Record == plan.Package)?.Name ?? plan.Name}\""
 				: plan.Replaces.Count > 0 ? $"Replaces the installed package {string.Join(", ", plan.Replaces.Select(r => $"\"{PackageName(r)}\""))}"
 				: $"New package \"{plan.Name}\"";
 			string file = Path.GetFileName(path.TrimEnd('\\'));
