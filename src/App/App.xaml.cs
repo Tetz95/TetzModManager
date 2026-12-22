@@ -10,8 +10,9 @@ namespace TetzModManager.App;
 /// </summary>
 public partial class App : Application
 {
-	private const string PipeName = "TetzModManager.Links";
+	private static string PipeName => "TetzModManager.Links" + Settings.Scope;
 	private Mutex? _single;
+	private Mutex? _usesLock;
 
 	protected override void OnStartup(StartupEventArgs e)
 	{
@@ -22,7 +23,7 @@ public partial class App : Application
 			MainWindow.Show();
 			return;
 		}
-		_single = new Mutex(true, @"Local\TetzModManager.Single", out bool first);
+		_single = new Mutex(true, WorkLock.SingleMutex, out bool first);
 		if (!first)
 		{
 			try
@@ -42,6 +43,7 @@ public partial class App : Application
 			Shutdown();
 			return;
 		}
+		_usesLock = new Mutex(false, WorkLock.WindowMutex);
 		MainWindow window = new();
 		MainWindow = window;
 		window.Show();
@@ -80,6 +82,7 @@ public partial class App : Application
 
 	protected override void OnExit(ExitEventArgs e)
 	{
+		_usesLock?.Dispose();
 		_single?.Dispose();
 		base.OnExit(e);
 	}

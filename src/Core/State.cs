@@ -41,6 +41,11 @@ public sealed class PackageRecord
 	/// <summary>Whether the latest file was uploaded after the installed one (null: unknown, versions decide).</summary>
 	public bool? LatestIsNewer { get; set; }
 
+	/// <summary>Mods whose installed copy is a test build (tmm install --test): not archived, the release stays the rollback copy.</summary>
+	public List<string> TestMods { get; set; } = [];
+	/// <summary>Mods whose test build was rolled back: it's the kept copy now, so rolling back again puts it back.</summary>
+	public List<string> UndoneTestMods { get; set; } = [];
+
 	public bool IsAddOn => Members.Count == 0 && Overlays.Count > 0;
 }
 
@@ -50,7 +55,7 @@ public sealed class StateStore
 	public int Version { get; set; } = 2;
 	public List<PackageRecord> Packages { get; set; } = [];
 
-	private static string FilePath => Path.Combine(Settings.DataDir, "state.json");
+	public static string FilePath => Path.Combine(Settings.DataDir, "state.json");
 
 	public PackageRecord? Find(string id) => Packages.FirstOrDefault(p => p.Id == id);
 

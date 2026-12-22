@@ -373,9 +373,11 @@ public static class Installer
 	/// <summary>
 	/// Installs a plan: each copied mod's current folder is kept for rollback and the new files copied in (plain copies);
 	/// Preferences.json gets the version (or a new enabled entry); add-on files go into their mods' folders; other
-	/// packages' add-ons for a replaced mod are put back; the package is recorded and its archive filed.
+	/// packages' add-ons for a replaced mod are put back; the package is recorded and its archive filed. A test build
+	/// isn't archived (the release's archive stays), and is never kept for rollback over the release it replaced.
 	/// </summary>
-	public static PackageRecord Apply(Settings settings, StateStore state, InstallPlan plan, NexusSource? nexus, Action<string> log, bool removeLeftovers = false)
+	public static PackageRecord Apply(Settings settings, StateStore state, InstallPlan plan, NexusSource? nexus, Action<string> log, bool removeLeftovers = false,
+		bool test = false)
 	{
 		Game.EnsureClosed(settings);
 		Preferences prefs = Preferences.Load(settings.PreferencesPath);
@@ -389,16 +391,30 @@ public static class Installer
 				continue;
 			}
 			bool kept = false;
+			string? replacedTest = null;
 			if (Directory.Exists(p.Target))
 			{
-				KeepPrevious(p.Target, p.Manifest.Key);
-				kept = true;
+				if (HasPrevious(p.Manifest.Key) && plan.Package?.TestMods.Contains(p.Manifest.Key, StringComparer.OrdinalIgnoreCase) == true)
+				{
+					replacedTest = Path.Combine(Settings.WorkDir, Guid.NewGuid().ToString("N")[..12]);
+					Directory.CreateDirectory(Settings.WorkDir);
+					Files.MoveDirectory(p.Target, replacedTest);
+				}
+				else
+				{
+					KeepPrevious(p.Target, p.Manifest.Key);
+					kept = true;
+				}
 				replaced.Add(p.Manifest.Key);
 			}
 			Files.CopyDirectory(p.Source, p.Target);
-			List<string> carried = kept ? CarryOverSettings(PreviousPath(p.Manifest.Key), p.Target) : [];
+			List<string> carried = kept || replacedTest != null ? CarryOverSettings(replacedTest ?? PreviousPath(p.Manifest.Key), p.Target) : [];
+			if (replacedTest != null)
+			{
+				Files.TryDeleteDirectory(replacedTest);
+			}
 			string what = p.Existing == null ? $"Installed {p.Manifest.Name} {p.Manifest.Version}" : $"{p.Action} {p.Manifest.Name} {p.Existing.Manifest.Version} -> {p.Manifest.Version}";
-			log($"  {what} in \"{Path.GetFileName(p.Target)}\"" + (kept ? " (previous kept for rollback)" : ""));
+			log($"  {what} in \"{Path.GetFileName(p.Target)}\"" + (kept ? " (previous kept for rollback)" : replacedTest != null ? " (replaces a test build; the copy from before it stays for rollback)" : ""));
 			foreach (string f in carried)
 			{
 				log($"    kept your {f}");
@@ -428,6 +444,9 @@ public static class Installer
 		rec.Source = nexus != null ? "nxm" : plan.IsFolder ? "folder" : "zip";
 		rec.SourceName = nexus?.FileName ?? Path.GetFileName(plan.SourcePath.TrimEnd('\\', '/'));
 		rec.InstalledAt = DateTime.Now;
+		List<string> copied = plan.Mods.Where(p => p.Copies).Select(p => p.Manifest.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+		rec.TestMods = rec.TestMods.Except(copied, StringComparer.OrdinalIgnoreCase).Where(k => rec.Members.Contains(k, StringComparer.OrdinalIgnoreCase)).Concat(test ? copied : []).ToList();
+		rec.UndoneTestMods = rec.UndoneTestMods.Except(copied, StringComparer.OrdinalIgnoreCase).ToList();
 		rec.LatestIsNewer = null;
 		rec.NewerThanNexus = false;
 		if (nexus != null)
@@ -471,6 +490,12 @@ public static class Installer
 		ReapplyAddOns(state, rec, replaced, plan, log);
 		KeepRequired(settings, state, prefs, before, gone, log);
 		prefs.Save();
+		if (test)
+		{
+			log("  a test build: not archived" + (rec.Archive != null ? $"; the release's archive stays: {rec.Archive}" : ""));
+			state.Save();
+			return rec;
+		}
 		string archived = plan.UpdatesPart ? ModArchive.StoreBeside(settings, state, rec, plan) : ModArchive.Store(settings, state, rec, plan, nexus?.FileName);
 		log($"  archive: {archived}");
 		state.Save();
@@ -569,7 +594,9 @@ public static class Installer
 	public static void RollBack(Settings settings, StateStore state, InstalledPackage package, Action<string> log)
 	{
 		Game.EnsureClosed(settings);
-		List<InstalledMod> mods = package.Members.Where(m => HasPrevious(m.Key)).ToList();
+		// After a test build only the mods it replaced go back: the package's others may keep a copy from long before.
+		List<string> only = package.Record is not PackageRecord r ? [] : r.TestMods.Count > 0 ? r.TestMods : r.UndoneTestMods;
+		List<InstalledMod> mods = package.Members.Where(m => HasPrevious(m.Key) && (only.Count == 0 || only.Contains(m.Key, StringComparer.OrdinalIgnoreCase))).ToList();
 		if (mods.Count == 0)
 		{
 			throw new InvalidOperationException($"No earlier version of {package.Name} is kept.");
@@ -596,6 +623,7 @@ public static class Installer
 		{
 			package.Record.NexusFileId = null;
 			package.Record.InstalledNexusVersion = null;
+			(package.Record.TestMods, package.Record.UndoneTestMods) = (package.Record.UndoneTestMods, package.Record.TestMods);
 			state.Save();
 		}
 	}
@@ -693,6 +721,27 @@ public static class Installer
 			KeepRequired(settings, state, prefs, before, mods, log);
 		}
 		prefs.Save();
+	}
+
+	/// <summary>Gives every entry in Preferences.json its installed mod's version: the game stops on its mod-change window otherwise.</summary>
+	public static int SyncVersions(Settings settings, Action<string> log)
+	{
+		Game.EnsureClosed(settings);
+		Preferences prefs = Preferences.Load(settings.PreferencesPath);
+		int n = 0;
+		// Two folders with one identifier: which one the game takes isn't this command's to say.
+		foreach (InstalledMod m in Scanner.ScanMods(settings, prefs).GroupBy(m => m.Key).Where(g => g.Count() == 1).Select(g => g.First())
+			.Where(m => m.InPreferences && m.PreferencesVersion != m.Manifest.Version))
+		{
+			prefs.SetVersionOrAdd(m.Manifest.Identifier!, m.Manifest.Version, m.Manifest.Scope);
+			log($"{m.Manifest.Name}: Preferences.json {m.PreferencesVersion} -> {m.Manifest.Version}");
+			n++;
+		}
+		if (n > 0)
+		{
+			prefs.Save();
+		}
+		return n;
 	}
 
 	private static bool Requires(ModManifest m, string identifier) => m.Required.Any(d => ModManifest.SplitDependency(d).Id == identifier);

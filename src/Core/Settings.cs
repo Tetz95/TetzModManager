@@ -59,6 +59,8 @@ public sealed class Settings
 
 	// TETZMM_DATA moves all of the tool's own files (settings, state, rollback copies) elsewhere: tests.
 	private static string? Override => Environment.GetEnvironmentVariable("TETZMM_DATA");
+	/// <summary>Added to the names of mutexes and pipes: a test's window and command line tool don't meet the real ones.</summary>
+	public static string Scope => Override is string o ? "." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(o).ToLowerInvariant())))[..12] : "";
 	public static string DataDir => Override ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TetzModManager");
 	public static string PreviousDir => Path.Combine(Override ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TetzModManager"), "previous");
 	public static string WorkDir => Path.Combine(Override ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TetzModManager"), "work");

@@ -100,7 +100,11 @@ public partial class MainWindow : Window
 	{
 		InitializeComponent();
 		RememberPlace();
-		_gameTimer.Tick += (_, _) => ShowGameStatus();
+		_gameTimer.Tick += (_, _) =>
+		{
+			ShowGameStatus();
+			RefreshIfChanged();
+		};
 		_gameTimer.Start();
 	}
 
@@ -345,6 +349,8 @@ public partial class MainWindow : Window
 
 	private void Refresh()
 	{
+		_stateRead = Written(StateStore.FilePath);
+		_prefsRead = Written(_settings.PreferencesPath);
 		Preferences? prefs = null;
 		try
 		{
@@ -542,8 +548,14 @@ public partial class MainWindow : Window
 
 	private async Task Execute(string what, Func<Task> work)
 	{
+		WorkLock? held = null;
 		try
 		{
+			held = await WorkLock.Take($"the manager's window ({what})", TimeSpan.FromMinutes(10), who => Log($"{what} waits for {who} to finish."))
+				?? throw new IOException($"{WorkLock.Holder() ?? "Another job"} is still changing mods. Try again when it's done.");
+			// The command line tool may have changed the packages since the window last read them.
+			_state = StateStore.Load();
+			Refresh();
 			await work();
 		}
 		catch (Exception e)
@@ -555,7 +567,45 @@ public partial class MainWindow : Window
 		{
 			_state = StateStore.Load();
 			Refresh();
+			held?.Dispose();
 		}
+	}
+
+	/// <summary>The package as it is now: a job may run long after its row was clicked, on a package list read again since.</summary>
+	private InstalledPackage Current(InstalledPackage p) =>
+		_scan.Packages.FirstOrDefault(x => x.Id == p.Id) ?? throw new InvalidOperationException($"{p.Name} isn't installed any more.");
+
+	/// <summary>For a quick change made right away: the lock, with the package list read again. False (and said so) when another program has it.</summary>
+	private bool TakeLock(string what, out WorkLock? held)
+	{
+		held = WorkLock.TryTake($"the manager's window ({what})");
+		if (held == null)
+		{
+			if (_busy)
+			{
+				return true;   // the window's own job has it
+			}
+			Log($"{what} not done: {WorkLock.Holder() ?? "another job"} is changing mods. Try again when it's done.");
+			return false;
+		}
+		_state = StateStore.Load();
+		return true;
+	}
+
+	private DateTime _stateRead, _prefsRead;
+
+	private static DateTime Written(string path) => File.Exists(path) ? File.GetLastWriteTimeUtc(path) : default;
+
+	/// <summary>Reads everything again when something else (the command line tool, the game) changed the packages or Preferences.json.</summary>
+	private void RefreshIfChanged()
+	{
+		if (_busy || (Written(StateStore.FilePath) == _stateRead && Written(_settings.PreferencesPath) == _prefsRead) || WorkLock.Holder() != null)
+		{
+			return;
+		}
+		_state = StateStore.Load();
+		Refresh();
+		Log("Read again: the mods or Preferences.json were changed outside this window.");
 	}
 
 	private bool GameClosedOrSay()
@@ -604,41 +654,9 @@ public partial class MainWindow : Window
 		}
 		try
 		{
-			List<string> lines = [];
-			bool ask = plan.Overlays.Count > 0;
-			if (plan.Mods.Count > 0 && plan.Mods.All(m => m.Manifest.Umm))
-			{
-				// Legacy (Unity Mod Manager) mods, e.g. an author's Legacy update on a page linked to a 0.6 conversion. The
-				// game loads none of them; data-only ones (no assembly) work only where a 0.6 mod reads them.
-				lines.Add(plan.Mods.Any(m => !string.IsNullOrEmpty(m.Manifest.UmmAssembly))
-					? "Only Legacy (Unity Mod Manager) mods, with DLLs: Railroader 0.6 doesn't load them."
-					: "Only Legacy (Unity Mod Manager) mods without DLLs: Railroader 0.6 doesn't load them itself; they work only if "
-						+ "another mod reads them (Rex's Tool Box reads Reaper's sound packs, for example).");
-				ask = true;
-			}
-			foreach (PlannedMod p in plan.Mods)
-			{
-				lines.Add(Describe(p));
-				ask |= p.Action is PlanAction.Downgrade or PlanAction.Blocked;
-				if (p.Existing?.LocalEdit is string edit && p.Copies)
-				{
-					lines.Add($"    your local edit in {edit} is replaced: if the update fixes what it was for, it can go");
-					ask = true;
-				}
-				if (p.ReplacesVortexFolder)
-				{
-					lines.Add("    deployed by Vortex now: Vortex will report it as changed until Railroader is removed from Vortex");
-					ask = true;
-				}
-			}
-			foreach (PlannedOverlay o in plan.Overlays)
-			{
-				lines.Add($"• {o.Files.Count} add-on files into {o.Target.Manifest.Name} (\"{o.Target.FolderName}\"), put back whenever that mod is reinstalled");
-			}
-			string PackageName(PackageRecord r) => _scan.Packages.FirstOrDefault(p => p.Record == r)?.Name ?? r.SourceName ?? "?";
-			string header = plan.Package != null ? $"Updates {(plan.UpdatesPart ? "part of " : "")}the installed package \"{_scan.Packages.FirstOrDefault(p => p.Record == plan.Package)?.Name ?? plan.Name}\""
-				: plan.Replaces.Count > 0 ? $"Replaces the installed package {string.Join(", ", plan.Replaces.Select(r => $"\"{PackageName(r)}\""))}"
-				: $"New package \"{plan.Name}\"";
+			InstallReview review = InstallReview.Of(plan, installed);
+			List<string> lines = review.Lines;
+			string header = review.Header;
 			string file = Path.GetFileName(path.TrimEnd('\\'));
 			bool removeLeftovers = false;
 			if (plan.Leftovers.Count > 0)
@@ -647,11 +665,7 @@ public partial class MainWindow : Window
 				// alone, they'd stay installed and enabled beside the new file.
 				lines.Add("");
 				lines.Add($"The new file no longer carries {plan.Leftovers.Count} of the installed mods:");
-				lines.AddRange(plan.Leftovers.Take(12).Select(m => $"    {m.Manifest.Name} {m.Manifest.Version} (\"{m.FolderName}\")"));
-				if (plan.Leftovers.Count > 12)
-				{
-					lines.Add($"    and {plan.Leftovers.Count - 12} more");
-				}
+				lines.AddRange(review.Leftovers);
 				MessageBoxResult answer = MessageBox.Show(this, $"{file}\n{header}:\n\n{string.Join("\n", lines)}\n\n"
 					+ "Yes: install it and uninstall those (their archive stays in the archive folder).\n"
 					+ "No: install it and keep those, as a package of their own.\nCancel: don't install.",
@@ -663,7 +677,7 @@ public partial class MainWindow : Window
 				}
 				removeLeftovers = answer == MessageBoxResult.Yes;
 			}
-			else if (ask && MessageBox.Show(this, $"{file}\n{header}:\n\n{string.Join("\n", lines)}\n\nGo ahead?",
+			else if (review.Ask && MessageBox.Show(this, $"{file}\n{header}:\n\n{string.Join("\n", lines)}\n\nGo ahead?",
 				"Install", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
 			{
 				Log($"Not installed: {file}");
@@ -678,30 +692,14 @@ public partial class MainWindow : Window
 		}
 	}
 
-	private static string Describe(PlannedMod p)
-	{
-		string folder = Path.GetFileName(p.Target);
-		string version = p.Existing != null && p.Existing.Manifest.Version != p.Manifest.Version ? $"{p.Existing.Manifest.Version} → {p.Manifest.Version}" : p.Manifest.Version;
-		string what = p.Action switch
-		{
-			PlanAction.Install => $"new, folder \"{folder}\"",
-			PlanAction.Update => p.Reason ?? "update",
-			PlanAction.Reinstall => "same version, copied again",
-			PlanAction.Downgrade => "OLDER than the installed one",
-			PlanAction.KeepInstalled => $"{(p.Shared ? "shared, " : "")}left as it is: {p.Reason}",
-			_ => $"skipped: {p.Reason}",
-		};
-		return $"{(p.Copies ? "•" : "–")} {p.Manifest.Name} {version} ({what})";
-	}
-
 	/// <summary>Each mod of the archive as its own package; always asks first, listing them all.</summary>
 	private async Task InstallSeparately(string path, InstallPlan plan, ScanResult installed)
 	{
 		List<InstallPlan> plans = Installer.Split(_settings, plan, installed, _state, out List<PlannedMod> skipped);
 		try
 		{
-			List<string> lines = plans.Select(s => Describe(s.Mods[0]) + (s.Package != null ? "  [its own package]" : "  [new package]")).ToList();
-			lines.AddRange(skipped.Select(Describe));
+			List<string> lines = plans.Select(s => InstallReview.Describe(s.Mods[0]) + (s.Package != null ? "  [its own package]" : "  [new package]")).ToList();
+			lines.AddRange(skipped.Select(InstallReview.Describe));
 			string name = Path.GetFileName(path.TrimEnd('\\'));
 			if (plans.Count == 0)
 			{
@@ -727,33 +725,14 @@ public partial class MainWindow : Window
 		}
 	}
 
-	/// <summary>The Nexus page's name, which names a package of several mods; null when Nexus doesn't answer.</summary>
-	private async Task<string?> PageName(NexusClient nexus, int modId)
-	{
-		try
-		{
-			string name = (await nexus.Mod(modId)).Name.Trim();
-			return name.Length > 0 ? name : null;
-		}
-		catch (Exception e)
-		{
-			Log($"Nexus page name for {modId}: {e.Message}");
-			return null;
-		}
-	}
-
 	private async Task DownloadAndInstall(NexusClient nexus, int modId, int fileId, string? key, string? expires)
 	{
-		NexusFile file = await nexus.File(modId, fileId);
-		Log($"Downloading {file.Name} {file.Version} ({file.FileName})...");
-		string url = await nexus.DownloadLink(modId, fileId, key, expires);
-		string dest = Path.Combine(Settings.WorkDir, "downloads", file.FileName);
 		Progress.IsIndeterminate = false;
-		await nexus.Download(url, dest, new Progress<double>(p => Progress.Value = p * 100));
+		(string dest, NexusSource source) = await nexus.Fetch(modId, fileId, key, expires, Log, new Progress<double>(p => Progress.Value = p * 100));
 		Progress.IsIndeterminate = true;
 		try
 		{
-			await Install(dest, new NexusSource(modId, fileId, file.FileName, file.Version, await PageName(nexus, modId) ?? Installer.CleanName(file.Name)));
+			await Install(dest, source);
 		}
 		finally
 		{
@@ -990,6 +969,11 @@ public partial class MainWindow : Window
 			Refresh();
 			return;
 		}
+		if (!TakeLock($"{(on ? "Enable" : "Disable")} {what}", out WorkLock? held))
+		{
+			Refresh();
+			return;
+		}
 		try
 		{
 			Log($"{(on ? "Enabled" : "Disabled")} {what}");
@@ -998,6 +982,10 @@ public partial class MainWindow : Window
 		catch (Exception ex) when (ex is IOException or InvalidOperationException)
 		{
 			Log(ex.Message);
+		}
+		finally
+		{
+			held?.Dispose();
 		}
 		Refresh();
 	}
@@ -1040,7 +1028,13 @@ public partial class MainWindow : Window
 		{
 			return;
 		}
-		PackageRecord r = row.Package.Record ?? NewRecord(row.Package);
+		if (!TakeLock($"Link {row.Name}", out WorkLock? held))
+		{
+			return;
+		}
+		using WorkLock? locked = held;
+		InstalledPackage package = Scanner.Scan(_settings, null, _state).Packages.FirstOrDefault(p => p.Id == row.Package.Id) ?? row.Package;
+		PackageRecord r = package.Record ?? NewRecord(package);
 		System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(answer, @"(?:mods/)?(\d+)\s*/?\s*$");
 		r.NexusFileId = null;
 		r.LatestVersion = null;
@@ -1089,7 +1083,11 @@ public partial class MainWindow : Window
 		if (MessageBox.Show(this, $"Put back the copies kept from before the last install of:\n\n{string.Join("\n", mods)}", "Roll back",
 			MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
 		{
-			await Run("Roll back", () => Task.Run(() => Installer.RollBack(_settings, _state, row.Package, Log)));
+			await Run("Roll back", () =>
+			{
+				InstalledPackage package = Current(row.Package);
+				return Task.Run(() => Installer.RollBack(_settings, _state, package, Log));
+			});
 		}
 	}
 
@@ -1109,7 +1107,11 @@ public partial class MainWindow : Window
 		if (MessageBox.Show(this, $"Uninstall {row.Name}?\n\n{string.Join("\n", lines)}\n\nFolders move out of Mods (kept for rollback) and leave Preferences.json. The archive stays.",
 			"Uninstall", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
 		{
-			await Run("Uninstall", () => Task.Run(() => Installer.Uninstall(_settings, _state, p, Log)));
+			await Run("Uninstall", () =>
+			{
+				InstalledPackage package = Current(p);
+				return Task.Run(() => Installer.Uninstall(_settings, _state, package, Log));
+			});
 		}
 	}
 

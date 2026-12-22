@@ -92,6 +92,34 @@ handler that was there before, and "Give Nexus links back" restores it).
 - **Notes** also flag the same mod in two folders, a Preferences.json version differing from the folder's, a game-version
   pin, and a package member missing from Mods.
 
+## Command line (0.4.0)
+
+`tmm.exe`, in the same folder, does the window's jobs from a terminal or a script. `<mod>` is an identifier, a package
+or folder name, or any part of one that fits only one package.
+
+| Command | |
+|---|---|
+| `tmm status` | home folder, whether the game runs, counts, updates, test builds, version mismatches |
+| `tmm list [text]` | installed packages; `--updates`, `--notes`, `--off`, `--test` |
+| `tmm info <mod>` | one package in full |
+| `tmm check` | ask Nexus for updates |
+| `tmm install <archive, folder or nxm link>...` | `--test`, `--separate`, `--leftovers keep` or `remove`, `--dry-run` |
+| `tmm update <mod>...` or `--all` | download and install updates (needs the API key and Premium); `--dry-run` |
+| `tmm rollback <mod>` | put back the copy from before the last install |
+| `tmm enable <mod>...`, `tmm disable <mod>...` | a package, or one mod of it by its identifier |
+| `tmm uninstall <mod>` | lists what goes; `--yes` does it |
+| `tmm sync` | give Preferences.json the installed versions (the game stops at startup when they differ) |
+
+- **It never answers a question for you.** Where the window would ask (an older version, your own local edit, add-on
+  files, mods the new file no longer carries), it prints the question, leaves that one alone and ends with exit code 3.
+  `--yes` or `--leftovers` answers it.
+- **Test builds**: `install --test` puts a build of your own in and keeps Preferences.json in step, but doesn't archive
+  it. However many you install, `rollback` returns to the release you had before the first.
+- **Exit codes**: 0 done, 1 failed, 2 wrong command or mod, 3 needs an answer, 4 Railroader is running, 5 another job is
+  changing mods. `--json` (status, list, info, check) prints JSON. `--wait <seconds>` sets how long to wait for another job.
+- The window can stay open: the two take turns, and the window reads the list again when the command line changed
+  something. What the command line does is in the same `log.txt`, marked `[tmm]`.
+
 Its own files: `%APPDATA%\TetzModManager` (settings, package list, Preferences.json backups, window places) and
 `%LOCALAPPDATA%\TetzModManager` (rollback copies, work folder).
 
@@ -100,10 +128,13 @@ Its own files: `%APPDATA%\TetzModManager` (settings, package list, Preferences.j
 ```bash
 dotnet build TetzModManager.sln
 dotnet publish src/App/App.csproj -c Release -o <folder>   # the folder name must not contain an apostrophe
+dotnet publish src/Cli/Cli.csproj -c Release -o <folder>   # the command line tool, into the same folder
 # release build: no debug files or local paths in the DLLs
-dotnet publish src/App/App.csproj -c Release -o <folder> -p:DebugType=none -p:DebugSymbols=false "-p:PathMap=<repo folder>=."
+dotnet publish src/App/App.csproj -c Release -o <folder> -p:DebugType=none -p:DebugSymbols=false "-p:PathMap=<repo folder>=."   # and Cli.csproj
 # smoke test: reads a real home folder, installs into a throwaway one
 TETZMM_DATA=<scratch> dotnet run --project tools/SmokeTest -- "<home>" "<folder of mod zips: Vortex downloads or the archive>" "<mod zip>" "<older zip of that mod>" [online]
+# the command line tool's tests (nothing real is read)
+TETZMM_DATA=<scratch> dotnet run --project tools/SmokeTest -- cli
 ```
 
 `TETZMM_DATA` moves all of the tool's own files (settings, state, rollback copies, work folder) for tests;

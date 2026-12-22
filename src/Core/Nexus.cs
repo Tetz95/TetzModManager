@@ -125,6 +125,25 @@ public sealed class NexusClient : IDisposable
 			}
 		}
 	}
+	/// <summary>Downloads a file into the work folder; the caller deletes it. A package of several mods is named after the page.</summary>
+	public async Task<(string Path, NexusSource Source)> Fetch(int modId, int fileId, string? key, string? expires, Action<string> log, IProgress<double>? progress = null)
+	{
+		NexusFile file = await File(modId, fileId);
+		log($"Downloading {file.Name} {file.Version} ({file.FileName})...");
+		string dest = Path.Combine(Settings.WorkDir, "downloads", file.FileName);
+		await Download(await DownloadLink(modId, fileId, key, expires), dest, progress);
+		string? page = null;
+		try
+		{
+			page = (await Mod(modId)).Name.Trim();
+		}
+		catch (Exception e)
+		{
+			log($"Nexus page name for {modId}: {e.Message}");
+		}
+		return (dest, new NexusSource(modId, fileId, file.FileName, file.Version, page is { Length: > 0 } ? page : Installer.CleanName(file.Name)));
+	}
+
 
 	private static NexusFile ToFile(JsonElement f) => new(
 		f.GetProperty("file_id").GetInt32(),

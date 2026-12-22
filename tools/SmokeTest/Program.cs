@@ -2,7 +2,12 @@ using TetzModManager;
 
 // Smoke test. Reads the real home folder and Vortex downloads (never writes them); installs go into a throwaway home.
 // Usage: set TETZMM_DATA=<scratch>; dotnet run -- <real home> <Vortex downloads dir> <LT zip new> <LT zip old> [online]
+// or, for the command line tool alone (nothing real is read): dotnet run -- cli
 string data = Environment.GetEnvironmentVariable("TETZMM_DATA") ?? throw new Exception("Set TETZMM_DATA to a scratch folder.");
+if (args is ["cli"])
+{
+	return CliTests.Run(data);
+}
 string realHome = args[0], vortex = args[1], ltNew = args[2], ltOld = args[3];
 bool online = args.Length > 4 && args[4] == "online";
 void Log(string s) => Console.WriteLine(s);

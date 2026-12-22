@@ -272,6 +272,10 @@ public static class Scanner
 		}
 		if (p.Record != null)
 		{
+			if (p.Record.TestMods.Count > 0)
+			{
+				p.Notes.Add("A test build" + (p.Record.TestMods.Any(Installer.HasPrevious) ? ": Roll back puts the copy from before it back" : ""));
+			}
 			foreach (string key in p.Record.Overlays.Keys.Where(k => !byKey.ContainsKey(k)))
 			{
 				p.Notes.Add($"Add-on for {key}, which isn't installed");
