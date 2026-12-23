@@ -45,8 +45,38 @@ public sealed class PackageRecord
 	public List<string> TestMods { get; set; } = [];
 	/// <summary>Mods whose test build was rolled back: it's the kept copy now, so rolling back again puts it back.</summary>
 	public List<string> UndoneTestMods { get; set; } = [];
+	/// <summary>Where the copy a test build replaced came from (its Nexus file and version): a test build from a folder or
+	/// zip clears them, and rolling it back puts them back. Holds the test build's own while it's rolled back.</summary>
+	public SourceFields? Swapped { get; set; }
 
 	public bool IsAddOn => Members.Count == 0 && Overlays.Count > 0;
+}
+
+/// <summary>The part of a package's record an install sets from where its files came from.</summary>
+public sealed class SourceFields
+{
+	public string? Source { get; set; }
+	public string? SourceName { get; set; }
+	public DateTime? InstalledAt { get; set; }
+	public int? NexusFileId { get; set; }
+	public string? InstalledNexusVersion { get; set; }
+	public string? LatestVersion { get; set; }
+	public int? LatestFileId { get; set; }
+	public bool NewerThanNexus { get; set; }
+	public bool? LatestIsNewer { get; set; }
+
+	public static SourceFields Of(PackageRecord r) => new()
+	{
+		Source = r.Source, SourceName = r.SourceName, InstalledAt = r.InstalledAt, NexusFileId = r.NexusFileId,
+		InstalledNexusVersion = r.InstalledNexusVersion, LatestVersion = r.LatestVersion, LatestFileId = r.LatestFileId,
+		NewerThanNexus = r.NewerThanNexus, LatestIsNewer = r.LatestIsNewer,
+	};
+
+	public void PutInto(PackageRecord r)
+	{
+		(r.Source, r.SourceName, r.InstalledAt, r.NexusFileId, r.InstalledNexusVersion) = (Source, SourceName, InstalledAt, NexusFileId, InstalledNexusVersion);
+		(r.LatestVersion, r.LatestFileId, r.NewerThanNexus, r.LatestIsNewer) = (LatestVersion, LatestFileId, NewerThanNexus, LatestIsNewer);
+	}
 }
 
 /// <summary>%APPDATA%\TetzModManager\state.json.</summary>

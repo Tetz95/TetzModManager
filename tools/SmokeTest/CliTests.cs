@@ -43,6 +43,7 @@ internal static class CliTests
 
 	private static string? Installed(string id) => ModManifest.ReadFolder(Path.Combine(_home, "Mods", id.Replace('/', '-')))?.Version;
 	private static string? Pref(string id) => Preferences.Load(Path.Combine(_home, "Preferences.json")).Version(id);
+	private static (int?, string?) Link() => StateStore.Load().WithMember("t/linked").Select(r => (r.NexusFileId, r.InstalledNexusVersion)).First();
 	private static string[] Archives() => [.. Directory.GetFiles(Path.Combine(_data, "archive")).Select(f => Path.GetFileName(f)).Order()];
 
 	private static void Settings(string game) => File.WriteAllText(Path.Combine(_data, "settings.json"),
@@ -96,6 +97,21 @@ internal static class CliTests
 		// A test build of one mod of a pack: roll back leaves the others alone.
 		Check(Tmm("install", "--test", Mod("tb", "t/pack-b", "2.1.0")) == 0 && Installed("t/pack-b") == "2.1.0" && Tmm("rollback", "t/pack-b") == 0
 			&& Installed("t/pack-b") == "2.0.0" && Installed("t/pack-a") == "2.0.0", "a test build of one mod of a pack rolls back alone");
+
+		// A test build over a release from Nexus: roll back brings back the release's Nexus file, so updates match again.
+		Check(Tmm("install", Mod("lk1", "t/linked", "1.0.0")) == 0, "a release to link");
+		StateStore s = StateStore.Load();
+		PackageRecord linked = s.WithMember("t/linked").First();
+		(linked.NexusModId, linked.NexusFileId, linked.InstalledNexusVersion, linked.Source, linked.LatestFileId, linked.LatestVersion) = (7, 70, "1.0.0", "nxm", 70, "1.0.0");
+		s.Save();
+		Check(Tmm("install", "--test", Mod("lk2", "t/linked", "1.1.0")) == 0 && Link() == (null, null), "a test build isn't a Nexus file");
+		Check(Tmm("install", "--test", Mod("lk3", "t/linked", "1.2.0")) == 0 && Link() == (null, null), "nor is a second one");
+		Check(Tmm("rollback", "t/linked") == 0 && Installed("t/linked") == "1.0.0" && Link() == (70, "1.0.0") && Tmm("info", "t/linked") == 0 && _out.Contains("file 70"),
+			"roll back after test builds: the release's Nexus file and version come back");
+		Check(Tmm("rollback", "t/linked") == 0 && Installed("t/linked") == "1.2.0" && Link() == (null, null), "rolling back again: the test build, no Nexus file");
+		Check(Tmm("rollback", "t/linked") == 0 && Installed("t/linked") == "1.0.0" && Link() == (70, "1.0.0"), "and back to the release with its file");
+		Check(Tmm("install", Mod("lk4", "t/linked", "2.0.0")) == 0 && Tmm("rollback", "t/linked") == 0 && Installed("t/linked") == "1.0.0" && Link() == (null, null),
+			"a local release, rolled back: the kept copy's file isn't known");
 
 		// Enabling, and required mods.
 		Check(Tmm("disable", "t/pack-a") == 0 && Preferences.Load(Path.Combine(_home, "Preferences.json")).Enabled("t/pack-a") == false

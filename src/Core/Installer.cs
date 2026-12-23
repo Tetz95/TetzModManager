@@ -437,6 +437,10 @@ public static class Installer
 		{
 			state.Packages.Add(rec);
 		}
+		// A test build over a release keeps where the release came from, for roll back; one over a test build keeps the
+		// release's still; any other install leaves nothing to put back.
+		SourceFields replacedSource = SourceFields.Of(rec);
+		bool overTest = rec.TestMods.Count > 0;
 		List<string> inFile = plan.Mods.Where(p => p.Action != PlanAction.Blocked).Select(p => p.Manifest.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 		rec.Members = plan.UpdatesPart ? rec.Members.Union(inFile, StringComparer.OrdinalIgnoreCase).ToList() : inFile;
 		rec.Overlays = plan.Overlays.ToDictionary(o => o.Target.Key, o => o.Files, StringComparer.OrdinalIgnoreCase);
@@ -449,6 +453,7 @@ public static class Installer
 		rec.UndoneTestMods = rec.UndoneTestMods.Except(copied, StringComparer.OrdinalIgnoreCase).ToList();
 		rec.LatestIsNewer = null;
 		rec.NewerThanNexus = false;
+		rec.Swapped = !test ? null : overTest ? rec.Swapped : plan.Package != null ? replacedSource : null;
 		if (nexus != null)
 		{
 			rec.NexusModId = nexus.ModId;
@@ -619,11 +624,23 @@ public static class Installer
 		}
 		KeepRequired(settings, state, prefs, before, [], log);
 		prefs.Save();
-		if (package.Record != null)
+		if (package.Record is PackageRecord rec)
 		{
-			package.Record.NexusFileId = null;
-			package.Record.InstalledNexusVersion = null;
-			(package.Record.TestMods, package.Record.UndoneTestMods) = (package.Record.UndoneTestMods, package.Record.TestMods);
+			if (only.Count > 0 && rec.Swapped is SourceFields back)
+			{
+				// Rolling a test build back (or putting it back): the other copy's Nexus file and version come with it.
+				SourceFields now = SourceFields.Of(rec);
+				back.PutInto(rec);
+				rec.Swapped = now;
+			}
+			else
+			{
+				// The kept copy came from an earlier file than the one recorded; which one isn't known.
+				rec.NexusFileId = null;
+				rec.InstalledNexusVersion = null;
+				rec.Swapped = null;
+			}
+			(rec.TestMods, rec.UndoneTestMods) = (rec.UndoneTestMods, rec.TestMods);
 			state.Save();
 		}
 	}

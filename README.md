@@ -114,7 +114,8 @@ or folder name, or any part of one that fits only one package.
   files, mods the new file no longer carries), it prints the question, leaves that one alone and ends with exit code 3.
   `--yes` or `--leftovers` answers it.
 - **Test builds**: `install --test` puts a build of your own in and keeps Preferences.json in step, but doesn't archive
-  it. However many you install, `rollback` returns to the release you had before the first.
+  it. However many you install, `rollback` returns to the release you had before the first, still linked to its Nexus
+  file (0.4.1), so update checks know it again.
 - **Exit codes**: 0 done, 1 failed, 2 wrong command or mod, 3 needs an answer, 4 Railroader is running, 5 another job is
   changing mods. `--json` (status, list, info, check) prints JSON. `--wait <seconds>` sets how long to wait for another job.
 - The window can stay open: the two take turns, and the window reads the list again when the command line changed
