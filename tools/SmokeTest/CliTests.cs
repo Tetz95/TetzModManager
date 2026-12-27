@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TetzModManager;
@@ -40,6 +41,33 @@ internal static class CliTests
 		File.WriteAllText(Path.Combine(dir, file ?? "data.txt"), version);
 		return Path.Combine(_data, "src", source);
 	}
+
+	private static string RootZip(string name, string info)
+	{
+		string zip = Path.Combine(_data, "src", name + ".zip");
+		Directory.CreateDirectory(Path.GetDirectoryName(zip)!);
+		File.Delete(zip);
+		using ZipArchive z = ZipFile.Open(zip, ZipArchiveMode.Create);
+		foreach ((string file, string text) in new[] { ("Info.json", info), ("data.txt", "x") })
+		{
+			using StreamWriter w = new(z.CreateEntry(file).Open());
+			w.Write(text);
+		}
+		return zip;
+	}
+
+	// Every file under Mods, the kept copies and Preferences.json, with its content: the same before and after a failure.
+	private static string Everything() => string.Join("\n", new[] { Path.Combine(_home, "Mods"), Path.Combine(_data, "previous"), Path.Combine(_data, "archive") }
+		.Where(Directory.Exists).SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories)).Append(Path.Combine(_home, "Preferences.json")).Append(StateStore.FilePath)
+		.Order(StringComparer.Ordinal).Select(f => f + " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)))));
+
+	private static int WhileInUse(string file, params string[] args)
+	{
+		using FileStream f = new(file, FileMode.Open, FileAccess.Read, FileShare.None);
+		return Tmm(args);
+	}
+
+	private static int WorkLeft() => Directory.Exists(Path.Combine(_data, "work")) ? Directory.GetFileSystemEntries(Path.Combine(_data, "work")).Length : 0;
 
 	private static string? Installed(string id) => ModManifest.ReadFolder(Path.Combine(_home, "Mods", id.Replace('/', '-')))?.Version;
 	private static string? Pref(string id) => Preferences.Load(Path.Combine(_home, "Preferences.json")).Version(id);
@@ -136,6 +164,73 @@ internal static class CliTests
 		Check(Tmm("uninstall", "t/addon", "--yes") == 0 && Installed("t/addon") == null && Pref("t/addon") == null, "uninstall --yes");
 		Tmm("install", "--test", Mod("fresh", "t/fresh", "0.1.0"));
 		Check(Installed("t/fresh") == "0.1.0" && !Archives().Any(a => a.Contains("fresh")) && Tmm("rollback", "t/fresh") == Commands.Failed && Installed("t/fresh") == "0.1.0", "a test build of a new mod has nothing to roll back to");
+
+		// Names and identifiers that aren't folder names: never the Mods folder itself, never the folder of kept copies.
+		string mods = Path.Combine(_home, "Mods");
+		int folders = Directory.GetDirectories(mods).Length;
+		string slash = Path.Combine(Mod("slash", "t/slash", "1.0.0"), "t-slash") + Path.DirectorySeparatorChar;
+		Check(Tmm("install", slash) == 0 && Installed("t/slash") == "1.0.0" && Directory.GetDirectories(mods).Length == folders + 1 && Tmm("install", slash, "--yes") == 0
+			&& Installed("t/pack-a") != null, "a mod folder given with a trailing backslash goes into a folder of its own, twice");
+		foreach ((string name, string id) in new[] { ("", "t/no-name"), (".", "t/dot"), ("..", "t/dots"), (" ", "t/space"), ("CON", "t/device"), ("..\\\\..\\\\x", "t/path") })
+		{
+			folders = Directory.GetDirectories(mods).Length;
+			int files = Directory.GetFiles(mods).Length;
+			Check(Tmm("install", RootZip("Odd name", $$"""{"identifier":"{{id}}","version":"1.0.0","name":"{{name}}"}""")) == 0 && Directory.GetDirectories(mods).Length == folders + 1
+				&& Directory.GetFiles(mods).Length == files && Directory.GetDirectories(_home).Length == 1 && Installed("t/pack-a") != null, $"a mod named \"{name}\" goes into a folder of its own");
+			Tmm("uninstall", id, "--yes");
+		}
+		string kept = string.Join(",", Directory.GetDirectories(Path.Combine(_data, "previous")).Order());
+		foreach (string id in new[] { ".", ".." })
+		{
+			string zip = RootZip("Bad id", $$"""{"identifier":"{{id}}","version":"1.0.0","name":"Bad id"}""");
+			Check(Tmm("install", zip) == 0 && Tmm("install", zip, "--yes") == 0 && Tmm("uninstall", "Bad id", "--yes") == 0 && string.Join(",", Directory.GetDirectories(Path.Combine(_data, "previous")).Order()) == kept
+				&& File.Exists(StateStore.FilePath), $"an identifier of \"{id}\" leaves the other kept copies alone");
+		}
+
+		// A failure part-way: everything as it was.
+		Tmm("enable", "t/pack-a");
+		string all = Everything();
+		string p3 = Mod("p3", "t/pack-a", "3.0.0");
+		Mod("p3", "t/pack-b", "3.0.0");
+		Mod("p3", "t/pack-d", "3.0.0");
+		string inUse = Path.Combine(mods, "t-pack-d", "data.txt");
+		Check(WhileInUse(inUse, "install", p3) == Commands.Failed && _out.Contains("put back"), "a file in use in the third mod of a pack: the install fails and says so");
+		Check(Everything() == all && WorkLeft() == 0, "and every mod, kept copy, archive and setting is as before");
+		Check(WhileInUse(Path.Combine(_data, "src", "p3", "t-pack-d", "data.txt"), "install", p3) == Commands.Failed && Everything() == all && WorkLeft() == 0, "a new file that can't be read: the same");
+		string settings = File.ReadAllText(Path.Combine(_data, "settings.json"));
+		File.WriteAllText(Path.Combine(_data, "settings.json"), settings.Replace("archive", "log.txt"));
+		Check(Tmm("install", p3) == Commands.Failed && Everything() == all && WorkLeft() == 0, "an archive folder that can't be used: the same");
+		File.WriteAllText(Path.Combine(_data, "settings.json"), settings);
+		Check(WhileInUse(inUse, "uninstall", "t/pack-a", "--yes") == Commands.Failed && Everything() == all, "an uninstall that fails: the same");
+		Check(Tmm("install", p3) == 0 && Installed("t/pack-d") == "3.0.0" && Installed("t/pack-a") == "3.0.0", "and with nothing in the way it installs");
+		all = Everything();
+		Check(WhileInUse(inUse, "rollback", "t/pack-a") == Commands.Failed && Everything() == all, "a roll back that fails: the same");
+		Check(Tmm("rollback", "t/pack-a") == 0 && Installed("t/pack-d") == "2.0.0", "and then it rolls back");
+
+		// Uninstalling a test build keeps a copy: the archive is the release's.
+		Tmm("install", Mod("ut1", "t/tested", "1.0.0"));
+		Tmm("install", "--test", Mod("ut2", "t/tested", "1.1.0"));
+		Check(Tmm("uninstall", "t/tested") == Commands.Question && _out.Contains("test build is kept") && Tmm("uninstall", "t/tested", "--yes") == 0
+			&& ModManifest.ReadFolder(Path.Combine(_data, "previous", "t_tested"))?.Version == "1.1.0", "uninstalling a test build keeps a copy of it");
+
+		// Links, versions and paths from outside.
+		Check(NxmLink.Parse("nxm://railroader/mods/99999999999/files/1") == null && NxmLink.Parse("nxm://railroader/mods/1/files/2 --x") == null && NxmLink.Parse("nxm://railroader/mods/1/files/2?key=a\"b") == null
+			&& NxmLink.Parse("nxm://railroader/mods/1862/files/11514?key=ab_c-1&expires=1700000000&user_id=5") is { ModId: 1862, FileId: 11514, Key: "ab_c-1", Expires: "1700000000" }
+			&& NxmLink.Parse("nxm://railroader/mods/1862/files/11514") is { Key: null }, "odd nxm links are refused, real ones read");
+		Check(Versions.Compare(new string('9', 60), "1.0") > 0 && Versions.Compare("1.0", "1.0.0") == 0 && Versions.Compare("0.10", "0.9") > 0 && Versions.Compare("1.٣", "1") == 0, "versions with very long or foreign digits compare");
+		Check(Files.IsInside(@"a\b.txt") && !Files.IsInside(@"..\x") && !Files.IsInside(@"a\..\..\x") && !Files.IsInside(@"C:\x") && !Files.IsInside(@"\x") && !Files.IsInside("C:x"), "add-on paths outside the mod folder are refused");
+
+		// The tool's own files, damaged.
+		string state = StateStore.FilePath, good = File.ReadAllText(state);
+		int count = StateStore.Load().Packages.Count;
+		StateStore.Load().Save();
+		File.WriteAllText(state, good[..(good.Length / 2)]);
+		Check(Tmm("list") == 0 && _out.Contains("couldn't be read") && StateStore.Load().Packages.Count == count && File.Exists(state + ".corrupt"), "a damaged package list: the copy before it is used, and it says so");
+		File.WriteAllText(state, good);
+		File.WriteAllText(Path.Combine(_data, "settings.json"), "{ \"HomeDir\": ");
+		Check(Tmm("status") == Commands.Failed && _out.Contains("settings can't be read"), "damaged settings: nothing is done in a home folder nobody chose");
+		File.WriteAllText(Path.Combine(_data, "settings.json"), settings);
+		Tmm("status");
 
 		// The lock and the game.
 		using (WorkLock.TryTake("a test"))

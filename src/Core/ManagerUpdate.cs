@@ -7,7 +7,7 @@ using System.Text.Json;
 namespace TetzModManager;
 
 /// <summary>A release of the manager itself on GitHub.</summary>
-public sealed record ManagerRelease(Version Version, string Tag, string ZipUrl, string Page, string Notes);
+public sealed record ManagerRelease(Version Version, string Tag, string ZipUrl, string? Sha256, string Page, string Notes);
 
 /// <summary>Updates of the manager itself: the newest GitHub release, downloaded and swapped in once the manager has closed.</summary>
 public static class ManagerUpdate
@@ -42,15 +42,16 @@ public static class ManagerUpdate
 		{
 			return null;
 		}
-		string? zip = r.GetProperty("assets").EnumerateArray()
-			.Where(a => (a.GetProperty("name").GetString() ?? "").EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-			.Select(a => a.GetProperty("browser_download_url").GetString())
-			.FirstOrDefault();
-		if (zip == null)
+		// Only the release's own zip, from this repository's download address.
+		JsonElement zip = r.GetProperty("assets").EnumerateArray().FirstOrDefault(a => (a.GetProperty("name").GetString() ?? "") == $"TetzModManager-{version}.zip"
+			&& (a.GetProperty("browser_download_url").GetString() ?? "").StartsWith($"https://github.com/{Repo}/releases/download/", StringComparison.OrdinalIgnoreCase));
+		if (zip.ValueKind != JsonValueKind.Object)
 		{
 			return null;
 		}
-		return new ManagerRelease(version, tag, zip, r.GetProperty("html_url").GetString() ?? "",
+		string? digest = zip.TryGetProperty("digest", out JsonElement d) ? d.GetString() : null;
+		return new ManagerRelease(version, tag, zip.GetProperty("browser_download_url").GetString()!,
+			digest != null && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? digest[7..] : null, r.GetProperty("html_url").GetString() ?? "",
 			r.TryGetProperty("body", out JsonElement b) ? b.GetString() ?? "" : "");
 	}
 
@@ -81,6 +82,15 @@ public static class ManagerUpdate
 				}
 			}
 		}
+		// GitHub's own checksum of the file (a damaged or cut-off download; it can't tell a release someone else put there).
+		if (release.Sha256 != null)
+		{
+			await using FileStream f = File.OpenRead(zip);
+			if (!Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(f, ct)).Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
+			{
+				throw new InvalidDataException("The download doesn't match the checksum on GitHub: not installed. Try again.");
+			}
+		}
 		string extract = Path.Combine(dir, "files");
 		ZipFile.ExtractToDirectory(zip, extract);
 		string? exe = Directory.EnumerateFiles(extract, ExeName, SearchOption.AllDirectories).FirstOrDefault();
@@ -99,14 +109,35 @@ public static class ManagerUpdate
 		string log = Path.Combine(dir, "apply.log");
 		string exe = Path.Combine(installDir, ExeName);
 		StringBuilder s = new();
+		// The script is UTF-8, and cmd reads it in the system's old code page unless told: a user name with an accent in the
+		// path made the copy fail without a word. A % in a path is doubled, or cmd takes it for a variable.
+		static string Q(string path) => "\"" + path.TrimEnd('\\').Replace("%", "%%") + "\"";
+		// Windows' own tools by their full paths: another "find" (Git's, for one) can come first in PATH.
+		string sys = Environment.SystemDirectory + "\\";
 		s.AppendLine("@echo off");
+		s.AppendLine("chcp 65001 >nul");
 		s.AppendLine(":wait");
-		s.AppendLine($"tasklist /FI \"PID eq {pid}\" /NH | find \" {pid} \" >nul");
-		s.AppendLine("if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto wait)");
-		s.AppendLine($"robocopy \"{newDir.TrimEnd('\\')}\" \"{installDir.TrimEnd('\\')}\" /E /R:10 /W:1 /NP /LOG:\"{log}\" >nul");
-		s.AppendLine($"start \"\" \"{exe}\"");
-		File.WriteAllText(script, s.ToString(), Encoding.Default);
+		s.AppendLine($"{sys}tasklist.exe /FI \"PID eq {pid}\" /NH | {sys}find.exe \" {pid} \" >nul");
+		s.AppendLine($"if not errorlevel 1 ({sys}ping.exe -n 2 127.0.0.1 >nul & goto wait)");
+		s.AppendLine($"{sys}robocopy.exe {Q(newDir)} {Q(installDir)} /E /R:10 /W:1 /NP /UNILOG:{Q(log)} >nul");
+		s.AppendLine($"if errorlevel 8 echo failed>{Q(FailedMark)}");
+		s.AppendLine($"start \"\" {Q(exe)}");
+		File.Delete(FailedMark);
+		File.WriteAllText(script, s.ToString(), new UTF8Encoding(false));
 		Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{script}\"\"") { CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = dir });
+	}
+
+	private static string FailedMark => Path.Combine(Settings.WorkDir, "manager-update", "failed.txt");
+
+	/// <summary>Whether the last update couldn't replace the files (said once, on the next start).</summary>
+	public static string? TakeFailure()
+	{
+		if (!File.Exists(FailedMark))
+		{
+			return null;
+		}
+		File.Delete(FailedMark);
+		return $"The manager's update couldn't replace its files, so this is still {Current}. Details: {Path.Combine(Settings.WorkDir, "manager-update", "apply.log")}. You can also download the release and unzip it over the manager's folder.";
 	}
 
 	/// <summary>The folder the running manager was started from, when it's an installed copy that can be replaced.</summary>

@@ -10,13 +10,25 @@ namespace TetzModManager.App;
 /// </summary>
 public partial class App : Application
 {
-	private static string PipeName => "TetzModManager.Links" + Settings.Scope;
+	private static string PipeName => $"TetzModManager.Links{Settings.Scope}.{System.Diagnostics.Process.GetCurrentProcess().SessionId}";   // (each signed-in user's window has its own)
 	private Mutex? _single;
 	private Mutex? _usesLock;
 
 	protected override void OnStartup(StartupEventArgs e)
 	{
 		base.OnStartup(e);
+		// Anything not caught where it happened: said, logged, and the window stays (it may be in the middle of an install).
+		DispatcherUnhandledException += (_, x) =>
+		{
+			x.Handled = true;
+			if (MainWindow is MainWindow { IsLoaded: true } w)
+			{
+				w.ShowError(x.Exception);
+				return;
+			}
+			MessageBox.Show(x.Exception.ToString(), "Tetz's Mod Manager couldn't start");
+			Shutdown(1);
+		};
 		if (Environment.GetEnvironmentVariable("TETZMM_SNAPSHOT") != null)
 		{
 			MainWindow = new MainWindow(); // a test render, beside a running manager
@@ -74,8 +86,9 @@ public partial class App : Application
 					});
 				}
 			}
-			catch (IOException)
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
 			{
+				await Task.Delay(1000);   // (it was tried again at once, for as long as it failed)
 			}
 		}
 	}

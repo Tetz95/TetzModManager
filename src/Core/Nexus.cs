@@ -19,13 +19,14 @@ public sealed class NexusLimitException(string message) : HttpRequestException(m
 /// <summary>An nxm:// link from the website's "Mod Manager Download" button.</summary>
 public sealed partial record NxmLink(string Game, int ModId, int FileId, string? Key, string? Expires)
 {
-	[GeneratedRegex(@"^nxm://(?<game>[^/]+)/mods/(?<mod>\d+)/files/(?<file>\d+)", RegexOptions.IgnoreCase)]
+	[GeneratedRegex(@"^nxm://(?<game>[A-Za-z0-9_-]+)/mods/(?<mod>[0-9]+)/files/(?<file>[0-9]+)/?(\?[^\s""]*)?$", RegexOptions.IgnoreCase)]
 	private static partial Regex Pattern();
 
 	public static NxmLink? Parse(string url)
 	{
 		Match m = Pattern().Match(url.Trim());
-		if (!m.Success)
+		// (A number too long for an id isn't a link: int.Parse threw, and with nothing to catch it the manager closed.)
+		if (!m.Success || !int.TryParse(m.Groups["mod"].Value, out int mod) || !int.TryParse(m.Groups["file"].Value, out int file))
 		{
 			return null;
 		}
@@ -34,7 +35,7 @@ public sealed partial record NxmLink(string Game, int ModId, int FileId, string?
 			Match q = Regex.Match(url, $@"[?&]{name}=([^&]+)");
 			return q.Success ? Uri.UnescapeDataString(q.Groups[1].Value) : null;
 		}
-		return new NxmLink(m.Groups["game"].Value.ToLowerInvariant(), int.Parse(m.Groups["mod"].Value), int.Parse(m.Groups["file"].Value), Query("key"), Query("expires"));
+		return new NxmLink(m.Groups["game"].Value.ToLowerInvariant(), mod, file, Query("key"), Query("expires"));
 	}
 }
 
@@ -48,9 +49,9 @@ public sealed class NexusClient : IDisposable
 	{
 		_http = new HttpClient { BaseAddress = new Uri("https://api.nexusmods.com/v1/"), Timeout = TimeSpan.FromMinutes(10) };
 		_http.DefaultRequestHeaders.Add("apikey", apiKey);
-		_http.DefaultRequestHeaders.Add("Application-Name", "RailroaderModManager");
-		_http.DefaultRequestHeaders.Add("Application-Version", "0.1.0");
-		_http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RailroaderModManager", "0.1.0"));
+		_http.DefaultRequestHeaders.Add("Application-Name", "TetzModManager");
+		_http.DefaultRequestHeaders.Add("Application-Version", ManagerUpdate.Current.ToString());
+		_http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("TetzModManager", ManagerUpdate.Current.ToString()));
 		_http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 	}
 
@@ -105,7 +106,7 @@ public sealed class NexusClient : IDisposable
 	{
 		// The CDN link is signed; the API key isn't sent there.
 		using HttpClient cdn = new() { Timeout = TimeSpan.FromMinutes(30) };
-		cdn.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RailroaderModManager", "0.1.0"));
+		cdn.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("TetzModManager", ManagerUpdate.Current.ToString()));
 		using HttpResponseMessage res = await cdn.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
 		res.EnsureSuccessStatusCode();
 		long? total = res.Content.Headers.ContentLength;
@@ -130,8 +131,16 @@ public sealed class NexusClient : IDisposable
 	{
 		NexusFile file = await File(modId, fileId);
 		log($"Downloading {file.Name} {file.Version} ({file.FileName})...");
-		string dest = Path.Combine(Settings.WorkDir, "downloads", file.FileName);
-		await Download(await DownloadLink(modId, fileId, key, expires), dest, progress);
+		string dest = Files.Child(Path.Combine(Settings.WorkDir, "downloads"), Files.SafeName(file.FileName, $"{modId}-{fileId}.zip"));
+		try
+		{
+			await Download(await DownloadLink(modId, fileId, key, expires), dest, progress);
+		}
+		catch
+		{
+			System.IO.File.Delete(dest);   // half a file
+			throw;
+		}
 		string? page = null;
 		try
 		{
@@ -173,7 +182,7 @@ public sealed class NexusPublicClient : IDisposable
 	public NexusPublicClient()
 	{
 		_http = new HttpClient { Timeout = TimeSpan.FromMinutes(1) };
-		_http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RailroaderModManager", "0.1.0"));
+		_http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("TetzModManager", ManagerUpdate.Current.ToString()));
 	}
 
 	public void Dispose() => _http.Dispose();

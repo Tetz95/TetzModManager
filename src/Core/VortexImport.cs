@@ -147,7 +147,7 @@ public static partial class VortexImport
 						{
 							string p = prefix + top + "/";
 							overlays[target.Key] = names.Where(n => n.StartsWith(p, StringComparison.OrdinalIgnoreCase) && !n.EndsWith('/'))
-								.Select(n => n[p.Length..].Replace('/', Path.DirectorySeparatorChar)).ToList();
+								.Select(n => n[p.Length..].Replace('/', Path.DirectorySeparatorChar)).Where(Files.IsInside).ToList();
 						}
 					}
 					if (tops.Count != 1)

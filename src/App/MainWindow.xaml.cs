@@ -140,6 +140,12 @@ public partial class MainWindow : Window
 		{
 			_settings.Save();
 		}
+		LogProblem();
+		if (ManagerUpdate.TakeFailure() is string failure)
+		{
+			Log("! " + failure);
+			MessageBox.Show(this, failure, "Manager update", MessageBoxButton.OK, MessageBoxImage.Warning);
+		}
 		Refresh();
 		ShowGameStatus();
 		Log($"Mods: {_settings.ModsDir}" + (string.IsNullOrWhiteSpace(_settings.HomeDir) ? $" ({Steam.DetectHome().From})" : " (set in Settings)"));
@@ -496,6 +502,22 @@ public partial class MainWindow : Window
 		}
 	}
 
+	/// <summary>An error nothing else caught.</summary>
+	public void ShowError(Exception e)
+	{
+		Log("Unexpected error: " + e);
+		MessageBox.Show(this, e.Message, "Something went wrong", MessageBoxButton.OK, MessageBoxImage.Warning);
+	}
+
+	private void LogProblem()
+	{
+		if (Settings.TakeProblem() is string problem)
+		{
+			Log("! " + problem);
+			MessageBox.Show(this, problem, "Tetz's Mod Manager", MessageBoxButton.OK, MessageBoxImage.Warning);
+		}
+	}
+
 	private bool _logStarted;
 	private static string LogPath => Path.Combine(Settings.DataDir, "log.txt");
 
@@ -555,6 +577,7 @@ public partial class MainWindow : Window
 				?? throw new IOException($"{WorkLock.Holder() ?? "Another job"} is still changing mods. Try again when it's done.");
 			// The command line tool may have changed the packages since the window last read them.
 			_state = StateStore.Load();
+			LogProblem();
 			Refresh();
 			await work();
 		}
@@ -575,21 +598,42 @@ public partial class MainWindow : Window
 	private InstalledPackage Current(InstalledPackage p) =>
 		_scan.Packages.FirstOrDefault(x => x.Id == p.Id) ?? throw new InvalidOperationException($"{p.Name} isn't installed any more.");
 
-	/// <summary>For a quick change made right away: the lock, with the package list read again. False (and said so) when another program has it.</summary>
-	private bool TakeLock(string what, out WorkLock? held)
+	/// <summary>
+	/// A quick change (a box ticked, a link set): right away under the lock, with the package list read again, or in turn
+	/// when a job is running. It used to go ahead during an install, and one of the two then undid the other's change.
+	/// </summary>
+	private async Task QuickChange(string what, Action change, bool needsGameClosed)
 	{
-		held = WorkLock.TryTake($"the manager's window ({what})");
-		if (held == null)
+		if (_busy)
 		{
-			if (_busy)
+			await Run(what, () =>
 			{
-				return true;   // the window's own job has it
-			}
-			Log($"{what} not done: {WorkLock.Holder() ?? "another job"} is changing mods. Try again when it's done.");
-			return false;
+				change();
+				return Task.CompletedTask;
+			}, needsGameClosed);
+			return;
 		}
-		_state = StateStore.Load();
-		return true;
+		using (WorkLock? held = WorkLock.TryTake($"the manager's window ({what})"))
+		{
+			if (held == null)
+			{
+				Log($"{what} not done: {WorkLock.Holder() ?? "another job"} is changing mods. Try again when it's done.");
+			}
+			else
+			{
+				try
+				{
+					_state = StateStore.Load();
+					LogProblem();
+					change();
+				}
+				catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+				{
+					Log($"{what} failed: {ex.Message}");
+				}
+			}
+		}
+		Refresh();
 	}
 
 	private DateTime _stateRead, _prefsRead;
@@ -743,13 +787,20 @@ public partial class MainWindow : Window
 	/// <summary>A start argument or a forwarded one: an nxm link, an archive or a folder.</summary>
 	public async void HandleArgument(string arg)
 	{
-		if (arg.StartsWith("nxm://", StringComparison.OrdinalIgnoreCase))
+		try
 		{
-			await HandleNxm(arg);
+			if (arg.StartsWith("nxm://", StringComparison.OrdinalIgnoreCase))
+			{
+				await HandleNxm(arg);
+			}
+			else if ((File.Exists(arg) || Directory.Exists(arg)) && GameClosedOrSay())
+			{
+				await Run("Install", () => Install(arg, null));
+			}
 		}
-		else if ((File.Exists(arg) || Directory.Exists(arg)) && GameClosedOrSay())
+		catch (Exception e)
 		{
-			await Run("Install", () => Install(arg, null));
+			ShowError(e);   // (nothing waits for this method, so an error here would end the program)
 		}
 	}
 
@@ -768,7 +819,7 @@ public partial class MainWindow : Window
 				NxmHandler.Forward(_settings, url);
 				Log($"Passed a {link.Game} link on to the previous handler.");
 			}
-			catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+			catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
 			{
 				Log(e.Message);
 			}
@@ -782,6 +833,15 @@ public partial class MainWindow : Window
 		using NexusClient? nexus = Nexus();
 		if (nexus == null)
 		{
+			return;
+		}
+		// The button on Nexus puts a key in its links. A link without one comes from somewhere else, and with a Premium key
+		// it would download all the same: any web page could have a mod installed.
+		if ((link.Key == null || link.Expires == null) && MessageBox.Show(this,
+			$"A link that doesn't come from a download button on Nexus asks to install mod {link.ModId}, file {link.FileId}:\n\nhttps://www.nexusmods.com/{NexusClient.GameDomain}/mods/{link.ModId}\n\nDownload and install it?",
+			"Nexus link", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+		{
+			Log($"Not installed: mod {link.ModId} file {link.FileId}, from a link without a download key");
 			return;
 		}
 		await Run("Nexus download", () => DownloadAndInstall(nexus, link.ModId, link.FileId, link.Key, link.Expires));
@@ -962,32 +1022,21 @@ public partial class MainWindow : Window
 
 	// ---- enabling ----
 
-	private void SetEnabled(IEnumerable<InstalledMod> mods, bool on, string what)
+	private async void SetEnabled(IEnumerable<InstalledMod> mods, bool on, string what)
 	{
 		if (!GameClosedOrSay())
 		{
 			Refresh();
 			return;
 		}
-		if (!TakeLock($"{(on ? "Enable" : "Disable")} {what}", out WorkLock? held))
+		HashSet<string> keys = mods.Select(m => m.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+		await QuickChange($"{(on ? "Enable" : "Disable")} {what}", () =>
 		{
-			Refresh();
-			return;
-		}
-		try
-		{
+			// As they are now: a job before this one may have changed or removed some.
+			List<InstalledMod> now = Scanner.Scan(_settings, Preferences.Load(_settings.PreferencesPath), _state).Mods.Where(m => keys.Contains(m.Key)).ToList();
+			Installer.SetEnabled(_settings, _state, now, on, Log);
 			Log($"{(on ? "Enabled" : "Disabled")} {what}");
-			Installer.SetEnabled(_settings, _state, mods.ToList(), on, Log);
-		}
-		catch (Exception ex) when (ex is IOException or InvalidOperationException)
-		{
-			Log(ex.Message);
-		}
-		finally
-		{
-			held?.Dispose();
-		}
-		Refresh();
+		}, true);
 	}
 
 	private void OnTogglePackage(object sender, RoutedEventArgs e)
@@ -1016,7 +1065,7 @@ public partial class MainWindow : Window
 		}
 	}
 
-	private void OnLink(object sender, RoutedEventArgs e)
+	private async void OnLink(object sender, RoutedEventArgs e)
 	{
 		if (Selected.FirstOrDefault() is not PackageRow row)
 		{
@@ -1028,14 +1077,20 @@ public partial class MainWindow : Window
 		{
 			return;
 		}
-		if (!TakeLock($"Link {row.Name}", out WorkLock? held))
+		await QuickChange($"Link {row.Name}", () => Link(row, answer), false);
+	}
+
+	private void Link(PackageRow row, string answer)
+	{
+		System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(answer, @"(?:mods/)?([0-9]+)\s*/?\s*$");
+		int id = 0;
+		if (answer.Trim().Length > 0 && !(m.Success && int.TryParse(m.Groups[1].Value, out id)))
 		{
+			Log($"Not a Nexus mod id or page: {answer}");
 			return;
 		}
-		using WorkLock? locked = held;
 		InstalledPackage package = Scanner.Scan(_settings, null, _state).Packages.FirstOrDefault(p => p.Id == row.Package.Id) ?? row.Package;
 		PackageRecord r = package.Record ?? NewRecord(package);
-		System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(answer, @"(?:mods/)?(\d+)\s*/?\s*$");
 		r.NexusFileId = null;
 		r.LatestVersion = null;
 		r.LatestFileId = null;
@@ -1045,14 +1100,13 @@ public partial class MainWindow : Window
 			r.NexusModId = null;
 			Log($"Unlinked {row.Name} from Nexus");
 		}
-		else if (m.Success)
+		else
 		{
-			r.NexusModId = int.Parse(m.Groups[1].Value);
+			r.NexusModId = id;
 			r.LinkSource = "manual";
 			Log($"Linked {row.Name} to Nexus mod {r.NexusModId}");
 		}
 		_state.Save();
-		Refresh();
 	}
 
 	/// <summary>A record for a mod no package claims yet (linking it to Nexus makes it a package of one).</summary>
@@ -1104,7 +1158,7 @@ public partial class MainWindow : Window
 		{
 			lines.AddRange(p.Record.Overlays.Select(kv => $"• its {kv.Value.Count} files in {kv.Key}"));
 		}
-		if (MessageBox.Show(this, $"Uninstall {row.Name}?\n\n{string.Join("\n", lines)}\n\nFolders move out of Mods (kept for rollback) and leave Preferences.json. The archive stays.",
+		if (MessageBox.Show(this, $"Uninstall {row.Name}?\n\n{string.Join("\n", lines)}\n\n{UninstallNote(p)}",
 			"Uninstall", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
 		{
 			await Run("Uninstall", () =>
@@ -1113,6 +1167,16 @@ public partial class MainWindow : Window
 				return Task.Run(() => Installer.Uninstall(_settings, _state, package, Log));
 			});
 		}
+	}
+
+	private static string UninstallNote(InstalledPackage p)
+	{
+		bool archived = p.Record?.Archive is string a && File.Exists(a);
+		int kept = p.Own.Count(m => Installer.KeepsCopy(p, m)), all = p.Own.Count();
+		string folders = kept == 0 ? "The folders are deleted, with any settings the mods keep in them"
+			: kept == all ? $"The folders move out of Mods to {Settings.PreviousDir}"
+			: $"The folders leave Mods: test builds are kept in {Settings.PreviousDir}, the others are deleted, with any settings they keep in them";
+		return (all == 0 ? "" : folders + ", and leave Preferences.json. ") + (archived ? "The archive stays, so you can install it again." : "");
 	}
 
 	// ---- right-click menus ----
@@ -1233,6 +1297,11 @@ public partial class MainWindow : Window
 
 	private void OnRefresh(object sender, RoutedEventArgs e)
 	{
+		if (_busy)
+		{
+			Log("A job is running: the list is read again when it's done.");
+			return;
+		}
 		_state = StateStore.Load();
 		Refresh();
 	}
@@ -1247,6 +1316,11 @@ public partial class MainWindow : Window
 
 	private void OnSettings(object sender, RoutedEventArgs e)
 	{
+		if (_busy)
+		{
+			Log("A job is running: open Settings again when it's done.");
+			return;
+		}
 		SettingsWindow w = new(_settings) { Owner = this };
 		if (w.ShowDialog() == true)
 		{

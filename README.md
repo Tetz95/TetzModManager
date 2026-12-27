@@ -56,12 +56,14 @@ handler that was there before, and "Give Nexus links back" restores it).
   - Preferences.json gets the new version, or a new enabled entry (none for a mod that loads because another requires
     it: see below). Everything else in the file is written back as it
     was; the last 20 versions of the file are kept in `%APPDATA%\TetzModManager\preferences-backups`;
+  - an install, roll back or uninstall that fails part-way (a file in use, a full disk) is undone: every mod, kept copy
+    and setting is put back as it was, and the log says so;
   - nothing is changed while Railroader runs; it asks first for an older version, a blocked folder or an add-on.
 - **Archive**: each package's archive is copied to the archive folder (a folder install is zipped); the package's
   previous archive is deleted, so there is one per package.
 - **Uninstall** removes a package's mods and their Preferences.json entries. Its archive stays in the archive folder
-  (install it from there to get it back), so no rollback copy is kept; a package installed before the archive folder
-  existed (no archive) keeps one.
+  (install it from there to get it back), so no rollback copy is kept; a test build, or a package installed before the
+  archive folder existed (no archive), keeps one.
 - **Check for updates** matches each package to its Nexus file and finds that file's newest version. Legacy (2025.1) files
   are never offered: uploaded before 2026.1, or named or numbered "Legacy" or "2025.1". A hidden page offers nothing. It needs no API
   key. **Update** downloads and installs it (with a key; without one it opens the Nexus page). The check also runs by
@@ -136,6 +138,8 @@ dotnet publish src/App/App.csproj -c Release -o <folder> -p:DebugType=none -p:De
 TETZMM_DATA=<scratch> dotnet run --project tools/SmokeTest -- "<home>" "<folder of mod zips: Vortex downloads or the archive>" "<mod zip>" "<older zip of that mod>" [online]
 # the command line tool's tests (nothing real is read)
 TETZMM_DATA=<scratch> dotnet run --project tools/SmokeTest -- cli
+# the manager's own update, into a folder with accents in its name
+TETZMM_DATA=<scratch> dotnet run --project tools/SmokeTest -- selfupdate
 ```
 
 `TETZMM_DATA` moves all of the tool's own files (settings, state, rollback copies, work folder) for tests;

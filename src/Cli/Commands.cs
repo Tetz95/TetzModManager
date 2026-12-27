@@ -118,6 +118,12 @@ public sealed class Commands
 			throw new Stop(Usage, $"No command \"{command}\". \"tmm help\" lists them.");
 		}
 		Read(command, args, options);
+		SayProblem();
+		if (_settings.Unreadable)
+		{
+			// With the defaults it would work on Documents\Railroader, whatever the home folder was set to.
+			throw new Stop(Failed, "The manager's settings can't be read, so which home folder to work on isn't known. Open the manager's Settings and save them.");
+		}
 		switch (command)
 		{
 			case "status":
@@ -197,7 +203,19 @@ public sealed class Commands
 		throw new Stop(Busy, "An older version of the manager's window is open. Close it first: it doesn't know about changes made here.");
 	}
 
-	private void Load() => _state = StateStore.Load();
+	private void Load()
+	{
+		_state = StateStore.Load();
+		SayProblem();
+	}
+
+	private void SayProblem()
+	{
+		if (Settings.TakeProblem() is string problem)
+		{
+			Log("! " + problem, _err);
+		}
+	}
 
 	private ScanResult Scan() => Scanner.Scan(_settings, Preferences.Load(_settings.PreferencesPath), _state);
 
@@ -683,6 +701,10 @@ public sealed class Commands
 			_out.WriteLine($"  ! {m.Manifest.Name} is required by {string.Join(", ", m.RequiredBy)}, which then won't load");
 		}
 		_out.WriteLine(archived ? $"  Its archive stays: {p.Record!.Archive}" : "  It has no archive: a copy is kept.");
+		if (archived && p.Own.Where(m => Installer.KeepsCopy(p, m)).Select(m => m.Manifest.Name).ToList() is { Count: > 0 } tests)
+		{
+			_out.WriteLine($"  A copy of the test build is kept: {string.Join(", ", tests)}");
+		}
 		if (!_flags.Contains("--yes"))
 		{
 			_out.WriteLine("Not done: --yes uninstalls it.");

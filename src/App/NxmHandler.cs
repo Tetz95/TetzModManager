@@ -20,7 +20,7 @@ public static class NxmHandler
 		return k?.GetValue("") as string;
 	}
 
-	public static bool IsOurs() => CurrentCommand()?.Contains(ExePath, StringComparison.OrdinalIgnoreCase) == true;
+	public static bool IsOurs() => ExePath.Length > 0 && CurrentCommand()?.Contains(ExePath, StringComparison.OrdinalIgnoreCase) == true;
 
 	public static void TakeOver(Settings settings)
 	{
@@ -52,6 +52,11 @@ public static class NxmHandler
 	/// <summary>Runs the previous handler's command for a link this tool doesn't handle (another game's).</summary>
 	public static void Forward(Settings settings, string url)
 	{
+		// It goes into a command line: only a plain link (NxmLink.Parse lets no quotes or spaces through).
+		if (NxmLink.Parse(url) == null)
+		{
+			throw new InvalidOperationException("Not a Nexus mod link: " + url);
+		}
 		string cmd = settings.PreviousNxmCommand;
 		if (string.IsNullOrEmpty(cmd))
 		{
@@ -61,6 +66,10 @@ public static class NxmHandler
 		if (cmd.StartsWith('"'))
 		{
 			int end = cmd.IndexOf('"', 1);
+			if (end < 0)
+			{
+				throw new InvalidOperationException("The recorded nxm handler's command can't be read: " + cmd);
+			}
 			exe = cmd[1..end];
 			args = cmd[(end + 1)..].Trim();
 		}

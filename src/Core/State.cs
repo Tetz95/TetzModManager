@@ -133,32 +133,18 @@ public sealed class StateStore
 
 	public static StateStore Load()
 	{
-		try
+		StateStore s = JsonFile.Read<StateStore>(FilePath, Good, out _) ?? new StateStore();
+		foreach (PackageRecord p in s.Packages)
 		{
-			if (File.Exists(FilePath))
-			{
-				StateStore? s = JsonSerializer.Deserialize<StateStore>(File.ReadAllText(FilePath), Settings.Json);
-				if (s is { Version: >= 2 })
-				{
-					foreach (PackageRecord p in s.Packages)
-					{
-						p.Overlays = new Dictionary<string, List<string>>(p.Overlays, StringComparer.OrdinalIgnoreCase);
-					}
-					return s;
-				}
-			}
+			p.Overlays = new Dictionary<string, List<string>>(p.Overlays, StringComparer.OrdinalIgnoreCase);
 		}
-		catch (JsonException)
-		{
-		}
-		return new StateStore();
+		return s;
 	}
+
+	private static bool Good(StateStore s) => s is { Version: >= 2, Packages: not null };
 
 	public void Save()
 	{
-		Directory.CreateDirectory(Settings.DataDir);
-		string tmp = FilePath + ".tmp";
-		File.WriteAllText(tmp, JsonSerializer.Serialize(this, Settings.Json));
-		File.Move(tmp, FilePath, true);
+		JsonFile.Write(FilePath, this, Good);
 	}
 }

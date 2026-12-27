@@ -70,23 +70,20 @@ public sealed class Settings
 
 	public static Settings Load()
 	{
-		try
-		{
-			if (File.Exists(FilePath))
-			{
-				return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath), Json) ?? new Settings();
-			}
-		}
-		catch (JsonException)
-		{
-		}
-		return new Settings();
+		Settings? s = JsonFile.Read<Settings>(FilePath, _ => true, out bool unreadable);
+		return s ?? new Settings { Unreadable = unreadable };
 	}
+
+	/// <summary>There were settings, but neither they nor the copy before them could be read: these are the defaults, maybe with the wrong home folder.</summary>
+	[System.Text.Json.Serialization.JsonIgnore]
+	public bool Unreadable { get; private init; }
+
+	/// <summary>What went wrong reading the tool's own files since the last call, for the log; null when nothing did.</summary>
+	public static string? TakeProblem() => JsonFile.TakeProblem();
 
 	public void Save()
 	{
-		Directory.CreateDirectory(DataDir);
-		File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
+		JsonFile.Write(FilePath, this, _ => true);
 	}
 
 	public string? ReadNexusKey()

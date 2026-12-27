@@ -60,6 +60,8 @@ public sealed class InstallPlan : IDisposable
 	public bool NamedAfterArchive { get; set; }
 	/// <summary>The archive's name without its version or Nexus download suffix; the Nexus page name for downloads.</summary>
 	public string ArchiveName { get; set; } = "";
+	/// <summary>The mod is the archive's top itself (its folder here is a temporary one): its folder is named after the mod.</summary>
+	public bool NameFromManifest { get; init; }
 	/// <summary>
 	/// Other installed packages this Nexus file replaces: the update check found it as their newer file, and it carries
 	/// one of their mods (RTM Asset Pack 6.7, one mod, replacing 6.5's 56). Removed once it's installed.
@@ -96,8 +98,15 @@ public static class Installer
 		int? nexusFileId = null)
 	{
 		bool isFolder = Directory.Exists(source);
+		if (isFolder)
+		{
+			// "C:\x\MyMod\" (as tab completion writes it) has no file name: the mod's folder came out as Mods itself.
+			source = Path.TrimEndingDirectorySeparator(source);
+		}
 		string extract = isFolder ? source : Path.Combine(Settings.WorkDir, Guid.NewGuid().ToString("N")[..12]);
 		InstallPlan plan = new() { SourcePath = source, IsFolder = isFolder, ExtractDir = extract, OwnsExtractDir = !isFolder };
+		string archiveName = displayName ?? CleanName(isFolder ? Path.GetFileName(source) : Path.GetFileNameWithoutExtension(source));
+		plan.ArchiveName = archiveName;
 		try
 		{
 			if (!isFolder)
@@ -106,7 +115,7 @@ public static class Installer
 				Files.Extract(source, extract);
 			}
 			List<(string Root, ModManifest Manifest)> found = Files.FindRoots(extract)
-				.Select(r => (r, ModManifest.ReadFolder(r)))
+				.Select(r => (r, ModManifest.ReadFolder(r, r == extract && !isFolder ? archiveName : null)))
 				.Where(x => x.Item2 != null)
 				.Select(x => (x.r, x.Item2!))
 				.ToList();
@@ -125,8 +134,6 @@ public static class Installer
 				FindWholePackage(plan, found.Select(f => f.Manifest.Key).ToList(), state);
 			}
 			FindLeftovers(plan, installed, state, nexusModId, nexusFileId);
-			string archiveName = displayName ?? CleanName(Path.GetFileNameWithoutExtension(source.TrimEnd('\\', '/')));
-			plan.ArchiveName = archiveName;
 			plan.NamedAfterArchive = plan.Mods.Count(p => p.Action != PlanAction.Blocked) > 1
 				&& !plan.Mods.Any(p => Scanner.Normalize(p.Manifest.Name) is { Length: >= 3 } mod && Scanner.Normalize(archiveName) is { Length: >= 3 } arc
 					&& (mod.Contains(arc) || arc.Contains(mod)));
@@ -144,7 +151,7 @@ public static class Installer
 		if (plan.Mods.Count == 0 && plan.Overlays.Count == 0)
 		{
 			plan.Dispose();
-			throw new InvalidDataException($"Nothing to install in {Path.GetFileName(source.TrimEnd('\\', '/'))}: no folder with an Info.json, and no top folder named like an installed mod's folder.");
+			throw new InvalidDataException($"Nothing to install in {Path.GetFileName(source)}: no folder with an Info.json, and no top folder named like an installed mod's folder.");
 		}
 		return plan;
 	}
@@ -215,7 +222,8 @@ public static class Installer
 		foreach (PlannedMod m in plan.Mods.Where(m => m.Action != PlanAction.Blocked))
 		{
 			// Planned again as its own package: in the bundle's plan its own installed package made it look shared.
-			InstallPlan sub = new() { SourcePath = m.Source, IsFolder = true, ExtractDir = m.Source, OwnsExtractDir = false };
+			InstallPlan sub = new() { SourcePath = m.Source, IsFolder = true, ExtractDir = m.Source, OwnsExtractDir = false,
+				ArchiveName = plan.ArchiveName, NameFromManifest = m.Source == plan.ExtractDir && !plan.IsFolder };
 			sub.Package = state.Match([m.Manifest],
 				k => installed.Mods.FirstOrDefault(i => string.Equals(i.Key, k, StringComparison.OrdinalIgnoreCase))?.Manifest);
 			sub.Mods.Add(PlanMod(settings, sub, m.Source, m.Manifest, installed, state));
@@ -243,8 +251,11 @@ public static class Installer
 	private static PlannedMod PlanMod(Settings settings, InstallPlan plan, string root, ModManifest m, ScanResult installed, StateStore state)
 	{
 		InstalledMod? existing = installed.Mods.FirstOrDefault(i => string.Equals(i.Key, m.Key, StringComparison.OrdinalIgnoreCase));
-		string folderName = root == plan.ExtractDir && !plan.IsFolder ? SafeFolderName(m.Name, plan.ArchiveName) : Path.GetFileName(root);
-		string target = existing?.Folder ?? Path.Combine(settings.ModsDir, folderName);
+		// A mod at the top of its archive has no folder of its own: it's named after the mod. Whatever the name, it's one
+		// folder directly in Mods, never Mods itself or one outside it.
+		bool noFolder = root == plan.ExtractDir && (!plan.IsFolder || plan.NameFromManifest);
+		string folderName = Files.SafeName(noFolder ? m.Name : Path.GetFileName(root), Files.SafeName(plan.ArchiveName, Files.SafeName(m.Key, "mod")));
+		string target = existing?.Folder ?? Files.Child(settings.ModsDir, folderName);
 		if (existing == null)
 		{
 			InstalledMod? occupant = installed.Mods.FirstOrDefault(i => string.Equals(i.Folder, target, StringComparison.OrdinalIgnoreCase));
@@ -379,6 +390,24 @@ public static class Installer
 	public static PackageRecord Apply(Settings settings, StateStore state, InstallPlan plan, NexusSource? nexus, Action<string> log, bool removeLeftovers = false,
 		bool test = false)
 	{
+		Changes changes = new();
+		try
+		{
+			PackageRecord rec = Apply(settings, state, plan, nexus, log, removeLeftovers, test, changes);
+			changes.Commit(log);
+			return rec;
+		}
+		catch (Exception e)
+		{
+			log($"  ! Not installed: {e.Message}");
+			changes.Undo(log);
+			throw;
+		}
+	}
+
+	private static PackageRecord Apply(Settings settings, StateStore state, InstallPlan plan, NexusSource? nexus, Action<string> log, bool removeLeftovers,
+		bool test, Changes changes)
+	{
 		Game.EnsureClosed(settings);
 		Preferences prefs = Preferences.Load(settings.PreferencesPath);
 		ScanResult before = Scanner.Scan(settings, prefs, state);
@@ -390,29 +419,27 @@ public static class Installer
 				log($"  {p.Manifest.Name} {p.Manifest.Version}: {(p.Action == PlanAction.Blocked ? "skipped" : "left as it is")}, {p.Reason}");
 				continue;
 			}
+			if (p.Existing == null)
+			{
+				Files.Child(settings.ModsDir, Path.GetFileName(p.Target));   // (planned so already; a last look before folders move)
+			}
 			bool kept = false;
 			string? replacedTest = null;
 			if (Directory.Exists(p.Target))
 			{
 				if (HasPrevious(p.Manifest.Key) && plan.Package?.TestMods.Contains(p.Manifest.Key, StringComparer.OrdinalIgnoreCase) == true)
 				{
-					replacedTest = Path.Combine(Settings.WorkDir, Guid.NewGuid().ToString("N")[..12]);
-					Directory.CreateDirectory(Settings.WorkDir);
-					Files.MoveDirectory(p.Target, replacedTest);
+					replacedTest = changes.SetAside(p.Target);
 				}
 				else
 				{
-					KeepPrevious(p.Target, p.Manifest.Key);
+					KeepPrevious(p.Target, p.Manifest.Key, changes);
 					kept = true;
 				}
 				replaced.Add(p.Manifest.Key);
 			}
-			Files.CopyDirectory(p.Source, p.Target);
+			changes.CopyNew(p.Source, p.Target);
 			List<string> carried = kept || replacedTest != null ? CarryOverSettings(replacedTest ?? PreviousPath(p.Manifest.Key), p.Target) : [];
-			if (replacedTest != null)
-			{
-				Files.TryDeleteDirectory(replacedTest);
-			}
 			string what = p.Existing == null ? $"Installed {p.Manifest.Name} {p.Manifest.Version}" : $"{p.Action} {p.Manifest.Name} {p.Existing.Manifest.Version} -> {p.Manifest.Version}";
 			log($"  {what} in \"{Path.GetFileName(p.Target)}\"" + (kept ? " (previous kept for rollback)" : replacedTest != null ? " (replaces a test build; the copy from before it stays for rollback)" : ""));
 			foreach (string f in carried)
@@ -426,11 +453,11 @@ public static class Installer
 		}
 		foreach (PlannedOverlay o in plan.Overlays)
 		{
-			CopyFiles(o.Source, o.Target.Folder, o.Files);
+			CopyFiles(o.Source, o.Target.Folder, o.Files, changes);
 			log($"  Added {o.Files.Count} files to {o.Target.Manifest.Name} (\"{o.Target.FolderName}\")");
 		}
 
-		List<InstalledMod> gone = Leftovers(state, plan, prefs, removeLeftovers, log);
+		List<InstalledMod> gone = Leftovers(state, plan, prefs, removeLeftovers, log, changes);
 
 		PackageRecord rec = plan.Package ?? new PackageRecord();
 		if (plan.Package == null)
@@ -492,17 +519,20 @@ public static class Installer
 			rec.LatestFileId = null;
 		}
 
-		ReapplyAddOns(state, rec, replaced, plan, log);
+		ReapplyAddOns(state, rec, replaced, plan, log, changes);
 		KeepRequired(settings, state, prefs, before, gone, log);
-		prefs.Save();
+		// Before Preferences.json and the package list: an archive folder on a drive that isn't there stops the install.
 		if (test)
 		{
 			log("  a test build: not archived" + (rec.Archive != null ? $"; the release's archive stays: {rec.Archive}" : ""));
-			state.Save();
-			return rec;
 		}
-		string archived = plan.UpdatesPart ? ModArchive.StoreBeside(settings, state, rec, plan) : ModArchive.Store(settings, state, rec, plan, nexus?.FileName);
-		log($"  archive: {archived}");
+		else
+		{
+			string archived = plan.UpdatesPart ? ModArchive.StoreBeside(settings, state, rec, plan, changes) : ModArchive.Store(settings, state, rec, plan, nexus?.FileName, changes);
+			log($"  archive: {archived}");
+		}
+		changes.Remember(settings.PreferencesPath);
+		prefs.Save();
 		state.Save();
 		return rec;
 	}
@@ -510,7 +540,7 @@ public static class Installer
 	// The mods the new file no longer carries: uninstalled (no rollback copy when their package's archive is in the mod
 	// archive, as Uninstall), or kept as a package of their own, unlinked from Nexus so no update is offered for it. The
 	// packages the file replaces go either way.
-	private static List<InstalledMod> Leftovers(StateStore state, InstallPlan plan, Preferences prefs, bool remove, Action<string> log)
+	private static List<InstalledMod> Leftovers(StateStore state, InstallPlan plan, Preferences prefs, bool remove, Action<string> log, Changes changes)
 	{
 		List<InstalledMod> gone = [];
 		List<PackageRecord> old = [.. plan.Replaces];
@@ -525,11 +555,7 @@ public static class Installer
 			foreach (InstalledMod mod in left)
 			{
 				bool archived = old.Any(p => p.Members.Contains(mod.Key, StringComparer.OrdinalIgnoreCase) && p.Archive is string a && File.Exists(a));
-				KeepPrevious(mod.Folder, mod.Key);
-				if (archived)
-				{
-					Files.TryDeleteDirectory(PreviousPath(mod.Key));
-				}
+				TakeOut(mod, !archived, changes);
 				if (mod.Manifest.Identifier is string id)
 				{
 					prefs.Remove(id);
@@ -559,7 +585,7 @@ public static class Installer
 	}
 
 	/// <summary>Other packages' add-on files for mods that were just replaced, copied in again from their archives.</summary>
-	private static void ReapplyAddOns(StateStore state, PackageRecord current, List<string> replaced, InstallPlan plan, Action<string> log)
+	private static void ReapplyAddOns(StateStore state, PackageRecord current, List<string> replaced, InstallPlan plan, Action<string> log, Changes changes)
 	{
 		foreach (PackageRecord addOn in state.Packages.Where(p => p != current && p.Overlays.Keys.Any(k => replaced.Contains(k, StringComparer.OrdinalIgnoreCase))))
 		{
@@ -584,9 +610,14 @@ public static class Installer
 						log($"  ! {addOn.Name}: no \"{folderName}\" folder in its archive");
 						continue;
 					}
-					CopyFiles(src, target.Target, files);
+					CopyFiles(src, target.Target, files.Where(f => File.Exists(Path.Combine(src, f))).ToList(), changes);
 					log($"  Put back {addOn.Name}'s {files.Count} files in \"{folderName}\"");
 				}
+			}
+			catch (Exception e) when (e is IOException or InvalidDataException or NotSupportedException or UnauthorizedAccessException)
+			{
+				// Its archive is damaged, or 7-Zip has gone: the mod itself still updates.
+				log($"  ! {addOn.Name ?? addOn.Id}'s files for a replaced mod couldn't be put back ({e.Message}): install it again");
 			}
 			finally
 			{
@@ -606,16 +637,31 @@ public static class Installer
 		{
 			throw new InvalidOperationException($"No earlier version of {package.Name} is kept.");
 		}
+		Changes changes = new();
+		try
+		{
+			RollBack(settings, state, package, mods, only, log, changes);
+			changes.Commit(log);
+		}
+		catch (Exception e)
+		{
+			log($"  ! Not rolled back: {e.Message}");
+			changes.Undo(log);
+			throw;
+		}
+	}
+
+	private static void RollBack(Settings settings, StateStore state, InstalledPackage package, List<InstalledMod> mods, List<string> only, Action<string> log, Changes changes)
+	{
 		Preferences prefs = Preferences.Load(settings.PreferencesPath);
 		ScanResult before = Scanner.Scan(settings, prefs, state);
 		foreach (InstalledMod mod in mods)
 		{
 			string kept = PreviousPath(mod.Key);
 			ModManifest back = ModManifest.ReadFolder(kept) ?? throw new InvalidDataException($"The kept copy of {mod.Manifest.Name} has no readable Info.json.");
-			string swap = kept + ".swap";
-			Files.MoveDirectory(mod.Folder, swap);
-			Files.MoveDirectory(kept, mod.Folder);
-			Files.MoveDirectory(swap, kept);
+			string swap = changes.SetAside(mod.Folder);
+			changes.Move(kept, mod.Folder);
+			changes.Move(swap, kept);
 			if (back.Identifier is string id)
 			{
 				SetEntry(prefs, before, back, id);
@@ -623,6 +669,7 @@ public static class Installer
 			log($"Rolled back {mod.Manifest.Name}: {mod.Manifest.Version} -> {back.Version}");
 		}
 		KeepRequired(settings, state, prefs, before, [], log);
+		changes.Remember(settings.PreferencesPath);
 		prefs.Save();
 		if (package.Record is PackageRecord rec)
 		{
@@ -648,11 +695,35 @@ public static class Installer
 	public static bool HasPrevious(string key) => Directory.Exists(PreviousPath(key));
 
 	/// <summary>
-	/// Uninstalls a package: its own mods leave Mods (deleted when the package's archive is in the mod archive, else kept
-	/// as before) and Preferences.json, along with any older copy kept for rollback; libraries
+	/// Whether uninstalling keeps a copy of a mod: when the mod archive doesn't have what's installed, because there's no
+	/// archive of the package or because it's a test build (the archive is the release's).
+	/// </summary>
+	public static bool KeepsCopy(InstalledPackage package, InstalledMod mod) =>
+		package.Record?.Archive is not string archive || !File.Exists(archive)
+		|| package.Record.TestMods.Contains(mod.Key, StringComparer.OrdinalIgnoreCase);
+
+	/// <summary>
+	/// Uninstalls a package: its own mods leave Mods (deleted when the mod archive has them, else a copy is kept:
+	/// KeepsCopy) and Preferences.json, along with any older copy kept for rollback; libraries
 	/// another installed package carries stay; its add-on files are deleted. The archive stays.
 	/// </summary>
 	public static void Uninstall(Settings settings, StateStore state, InstalledPackage package, Action<string> log)
+	{
+		Changes changes = new();
+		try
+		{
+			Uninstall(settings, state, package, log, changes);
+			changes.Commit(log);
+		}
+		catch (Exception e)
+		{
+			log($"  ! Not uninstalled: {e.Message}");
+			changes.Undo(log);
+			throw;
+		}
+	}
+
+	private static void Uninstall(Settings settings, StateStore state, InstalledPackage package, Action<string> log, Changes changes)
 	{
 		Game.EnsureClosed(settings);
 		Preferences prefs = Preferences.Load(settings.PreferencesPath);
@@ -663,16 +734,13 @@ public static class Installer
 		bool archived = package.Record?.Archive is string archive && File.Exists(archive);
 		foreach (InstalledMod mod in package.Own)
 		{
-			KeepPrevious(mod.Folder, mod.Key);
-			if (archived)
-			{
-				Files.TryDeleteDirectory(PreviousPath(mod.Key));
-			}
+			bool copy = KeepsCopy(package, mod);
+			TakeOut(mod, copy, changes);
 			if (mod.Manifest.Identifier is string id)
 			{
 				prefs.Remove(id);
 			}
-			log($"Uninstalled {mod.Manifest.Name} {mod.Manifest.Version} (\"{mod.FolderName}\")" + (archived ? "" : ", a copy kept (no archive of it)"));
+			log($"Uninstalled {mod.Manifest.Name} {mod.Manifest.Version} (\"{mod.FolderName}\")" + (copy ? $", a copy kept in {PreviousPath(mod.Key)} ({(archived ? "a test build" : "no archive of it")})" : ""));
 		}
 		if (archived)
 		{
@@ -692,19 +760,16 @@ public static class Installer
 				{
 					continue;
 				}
-				foreach (string f in files)
+				foreach (string f in files.Where(Files.IsInside))
 				{
-					string path = Path.Combine(target.Folder, f);
-					if (File.Exists(path))
-					{
-						File.Delete(path);
-					}
+					changes.DeleteFile(Path.Combine(target.Folder, f));
 				}
 				log($"Removed {files.Count} add-on files from \"{target.FolderName}\"");
 			}
 			state.Packages.Remove(package.Record);
 		}
 		KeepRequired(settings, state, prefs, before, package.Own.ToList(), log);
+		changes.Remember(settings.PreferencesPath);
 		prefs.Save();
 		state.Save();
 	}
@@ -793,15 +858,33 @@ public static class Installer
 		}
 	}
 
+	// (An identifier of "." or ".." made this the folder of all the copies, or the one above, and the next line deleted it.)
 	private static string PreviousPath(string key) =>
-		Path.Combine(Settings.PreviousDir, string.Concat(key.Select(c => Path.GetInvalidFileNameChars().Contains(c) || c == ':' ? '_' : c)));
+		Files.Child(Settings.PreviousDir, Files.SafeName(key, "_" + Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(key))));
 
-	private static void KeepPrevious(string folder, string key)
+	private static void KeepPrevious(string folder, string key, Changes changes)
 	{
 		string dest = PreviousPath(key);
-		Directory.CreateDirectory(Settings.PreviousDir);
-		Files.TryDeleteDirectory(dest);
-		Files.MoveDirectory(folder, dest);
+		if (Directory.Exists(dest))
+		{
+			changes.SetAside(dest);
+		}
+		changes.Move(folder, dest);
+	}
+
+	// Out of Mods: into the kept copies, or gone along with any older kept copy.
+	private static void TakeOut(InstalledMod mod, bool keep, Changes changes)
+	{
+		if (keep)
+		{
+			KeepPrevious(mod.Folder, mod.Key, changes);
+			return;
+		}
+		changes.SetAside(mod.Folder);
+		if (HasPrevious(mod.Key))
+		{
+			changes.SetAside(PreviousPath(mod.Key));
+		}
 	}
 
 	// Files a mod writes for itself (its settings) aren't in its archive, so an update that replaces the folder left them
@@ -833,13 +916,11 @@ public static class Installer
 		return kept;
 	}
 
-	private static void CopyFiles(string from, string to, List<string> files)
+	private static void CopyFiles(string from, string to, List<string> files, Changes changes)
 	{
-		foreach (string f in files)
+		foreach (string f in files.Where(Files.IsInside))
 		{
-			string dest = Path.Combine(to, f);
-			Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-			File.Copy(Path.Combine(from, f), dest, true);
+			changes.CopyFile(Path.Combine(from, f), Path.Combine(to, f));
 		}
 	}
 
@@ -852,42 +933,44 @@ public static class Installer
 		s = System.Text.RegularExpressions.Regex.Replace(s, @"[\s_-]+v?\d+(\.\d+)*[a-z]?(\s*\(.*\))?$", "").Trim();
 		return s.Length > 0 ? s : archiveName.Trim();
 	}
-
-	private static string SafeFolderName(string name, string fallback)
-	{
-		string s = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim().TrimEnd('.');
-		return s.Length > 0 ? s : fallback;
-	}
 }
 
 /// <summary>The archive folder: one archive per package. A dropped folder is zipped into it.</summary>
 public static class ModArchive
 {
-	public static string Store(Settings settings, StateStore state, PackageRecord rec, InstallPlan plan, string? name)
+	public static string Store(Settings settings, StateStore state, PackageRecord rec, InstallPlan plan, string? name, Changes changes)
 	{
 		Directory.CreateDirectory(settings.ArchiveDir);
 		string fileName = name ?? (plan.IsFolder
 			? Safe($"{plan.Name} {plan.Mods.FirstOrDefault(m => !m.Shared)?.Manifest.Version ?? plan.Mods.FirstOrDefault()?.Manifest.Version}".Trim()) + ".zip"
 			: Path.GetFileName(plan.SourcePath));
 		string dest = FreeName(settings, state, rec, fileName);
+		Write(plan, dest, changes);
+		string? old = rec.Archive;
+		rec.Archive = dest;
+		changes.Afterwards(() => DeleteUnused(state, old, dest));
+		return dest;
+	}
+
+	private static void Write(InstallPlan plan, string dest, Changes changes)
+	{
 		if (plan.IsFolder)
 		{
-			File.Delete(dest);
+			changes.MakeRoom(dest);
 			ZipFile.CreateFromDirectory(plan.SourcePath, dest, CompressionLevel.Optimal, includeBaseDirectory: true);
 		}
 		else if (!string.Equals(Path.GetFullPath(plan.SourcePath), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
 		{
+			changes.MakeRoom(dest);
 			File.Copy(plan.SourcePath, dest, true);
 		}
-		Replace(state, rec, dest);
-		return dest;
 	}
 
 	/// <summary>
 	/// A partial update's file (InstallPlan.UpdatesPart): copied into the archive folder beside the package's own archive,
 	/// which stays the package's (it holds the mods this file doesn't). Never over an archive a package uses.
 	/// </summary>
-	public static string StoreBeside(Settings settings, StateStore state, PackageRecord rec, InstallPlan plan)
+	public static string StoreBeside(Settings settings, StateStore state, PackageRecord rec, InstallPlan plan, Changes changes)
 	{
 		Directory.CreateDirectory(settings.ArchiveDir);
 		string fileName = plan.IsFolder
@@ -898,15 +981,7 @@ public static class ModArchive
 		{
 			dest = Path.Combine(settings.ArchiveDir, $"{Path.GetFileNameWithoutExtension(fileName)} ({n}){Path.GetExtension(fileName)}");
 		}
-		if (plan.IsFolder)
-		{
-			File.Delete(dest);
-			ZipFile.CreateFromDirectory(plan.SourcePath, dest, CompressionLevel.Optimal, includeBaseDirectory: true);
-		}
-		else if (!string.Equals(Path.GetFullPath(plan.SourcePath), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
-		{
-			File.Copy(plan.SourcePath, dest, true);
-		}
+		Write(plan, dest, changes);
 		return dest;
 	}
 
@@ -926,6 +1001,11 @@ public static class ModArchive
 	{
 		string? old = rec.Archive;
 		rec.Archive = dest;
+		DeleteUnused(state, old, dest);
+	}
+
+	private static void DeleteUnused(StateStore state, string? old, string dest)
+	{
 		if (old != null && !string.Equals(old, dest, StringComparison.OrdinalIgnoreCase)
 			&& !state.Packages.Any(p => string.Equals(p.Archive, old, StringComparison.OrdinalIgnoreCase))
 			&& File.Exists(old))
@@ -934,7 +1014,7 @@ public static class ModArchive
 		}
 	}
 
-	private static string Safe(string s) => string.Concat(s.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+	private static string Safe(string s) => Files.SafeName(s, "mod");
 }
 
 /// <summary>File helpers: extraction (zip built in, 7z/rar through 7-Zip), mod roots, copies and moves.</summary>
@@ -942,12 +1022,40 @@ public static class Files
 {
 	private const string SevenZip = @"C:\Program Files\7-Zip\7z.exe";
 
+	private static readonly System.Text.RegularExpressions.Regex DeviceName = new(@"^(con|prn|aux|nul|com\d|lpt\d)(\.|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+	/// <summary>
+	/// A single file or folder name from text someone else wrote (a mod's name or identifier): never empty, never "." or
+	/// "..", never one Windows can't use.
+	/// </summary>
+	public static string SafeName(string name, string fallback)
+	{
+		string s = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim().TrimEnd('.', ' ');
+		return s.Length == 0 ? fallback : DeviceName.IsMatch(s) ? "_" + s : s;
+	}
+
+	/// <summary>A folder's direct child; an error when the name would lead to the folder itself or out of it.</summary>
+	public static string Child(string folder, string name)
+	{
+		string parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)), child = Path.GetFullPath(Path.Combine(parent, name));
+		if (!string.Equals(Path.GetDirectoryName(child), parent, StringComparison.OrdinalIgnoreCase))
+		{
+			throw new InvalidDataException($"\"{name}\" isn't a folder name that can be used in {parent}.");
+		}
+		return child;
+	}
+
+	/// <summary>Whether a relative path stays inside the folder it's relative to (an archive's entry may say "..\..\x" or "C:\x").</summary>
+	public static bool IsInside(string relative) =>
+		relative.Length > 0 && !Path.IsPathRooted(relative) && !relative.Contains(':') && !relative.Split('\\', '/').Any(p => p.Trim() is ".." or ".");
+
 	public static void Extract(string archive, string dest)
 	{
 		Directory.CreateDirectory(dest);
 		if (archive.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
 		{
 			ZipFile.ExtractToDirectory(archive, dest, true);
+			RefuseLinks(archive, dest);
 			return;
 		}
 		if (!File.Exists(SevenZip))
@@ -960,12 +1068,24 @@ public static class Files
 		psi.ArgumentList.Add("-o" + dest);
 		psi.ArgumentList.Add(archive);
 		using Process p = Process.Start(psi)!;
+		// Both read at once: with one after the other, 7-Zip stopped for good once the one not being read was full.
+		Task<string> errors = p.StandardError.ReadToEndAsync();
 		p.StandardOutput.ReadToEnd();
-		string err = p.StandardError.ReadToEnd();
+		string err = errors.GetAwaiter().GetResult();
 		p.WaitForExit();
 		if (p.ExitCode != 0)
 		{
 			throw new InvalidDataException($"7-Zip couldn't extract {Path.GetFileName(archive)}: {err.Trim()}");
+		}
+		RefuseLinks(archive, dest);
+	}
+
+	// A link in an archive leads out of its folder, and copying the folder would follow it.
+	private static void RefuseLinks(string archive, string dir)
+	{
+		if (new DirectoryInfo(dir).EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 }).Any(i => i.LinkTarget != null))
+		{
+			throw new InvalidDataException($"{Path.GetFileName(archive)} holds links to other folders: not installed.");
 		}
 	}
 
@@ -1014,8 +1134,21 @@ public static class Files
 			Directory.Move(from, to);
 			return;
 		}
-		CopyDirectory(from, to);
-		TryDeleteDirectory(from);
+		// Another drive: a copy, then the original goes. If either fails, the original is whole again and the copy gone.
+		try
+		{
+			CopyDirectory(from, to);
+			TryDeleteDirectory(from);
+		}
+		catch
+		{
+			if (Directory.Exists(to))
+			{
+				CopyDirectory(to, from);
+				TryDeleteDirectory(to);
+			}
+			throw;
+		}
 	}
 
 	public static void TryDeleteDirectory(string dir)

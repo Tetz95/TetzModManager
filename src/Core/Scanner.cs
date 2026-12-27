@@ -92,7 +92,16 @@ public sealed record ScanResult(List<InstalledMod> Mods, List<InstalledPackage> 
 
 public static class Game
 {
-	public static bool IsRunning(Settings s) => Process.GetProcessesByName(s.GameProcess).Length > 0;
+	public static bool IsRunning(Settings s)
+	{
+		// (Asked every 3 seconds: undisposed, each answer left a process handle open.)
+		Process[] found = Process.GetProcessesByName(s.GameProcess);
+		foreach (Process p in found)
+		{
+			p.Dispose();
+		}
+		return found.Length > 0;
+	}
 
 	public static void EnsureClosed(Settings s)
 	{

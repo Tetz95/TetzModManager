@@ -43,7 +43,7 @@ public sealed record ModManifest(
 		return null;
 	}
 
-	public static ModManifest? ReadFolder(string dir)
+	public static ModManifest? ReadFolder(string dir, string? fallbackName = null)
 	{
 		string? file = FindFile(dir);
 		if (file == null)
@@ -52,7 +52,7 @@ public sealed record ModManifest(
 		}
 		try
 		{
-			return Parse(File.ReadAllText(file), Path.GetFileName(dir));
+			return Parse(File.ReadAllText(file), fallbackName ?? Path.GetFileName(dir));
 		}
 		catch (Exception e) when (e is JsonException or IOException)
 		{
@@ -73,7 +73,7 @@ public sealed record ModManifest(
 		{
 			JsonElement deps = Prop(root, "dependencies") ?? default;
 			return new ModManifest(identifier, identifier,
-				Str(root, "name") ?? fallbackName,
+				Str(root, "name") is { } n && n.Trim().Length > 0 ? n : fallbackName,
 				Str(root, "version") ?? "",
 				Str(root, "author") ?? "",
 				Str(root, "description") ?? "",
@@ -86,7 +86,7 @@ public sealed record ModManifest(
 		if (id != null)
 		{
 			return new ModManifest("umm:" + id, null,
-				Str(root, "DisplayName") ?? id,
+				Str(root, "DisplayName") is { } n && n.Trim().Length > 0 ? n : id,
 				Str(root, "Version") ?? "",
 				Str(root, "Author") ?? "",
 				"",

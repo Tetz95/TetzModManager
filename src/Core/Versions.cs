@@ -5,7 +5,7 @@ namespace TetzModManager;
 /// <summary>Compares mod versions as authors write them: "2.5.2", "0.6.0c", "1.1", "rr2026-v1.4".</summary>
 public static partial class Versions
 {
-	[GeneratedRegex(@"\d+|[A-Za-z]+")]
+	[GeneratedRegex(@"[0-9]+|[A-Za-z]+")]
 	private static partial Regex Token();
 
 	public static int Compare(string? a, string? b)
@@ -18,15 +18,15 @@ public static partial class Versions
 			if (i >= x.Count || i >= y.Count)
 			{
 				string rest = i >= x.Count ? y[i] : x[i];
-				if (char.IsDigit(rest[0]) && decimal.Parse(rest) == 0)
+				if (char.IsAsciiDigit(rest[0]) && rest.All(d => d == '0'))
 				{
 					continue;
 				}
 				return i >= x.Count ? -1 : 1;
 			}
-			bool nx = char.IsDigit(x[i][0]), ny = char.IsDigit(y[i][0]);
+			bool nx = char.IsAsciiDigit(x[i][0]), ny = char.IsAsciiDigit(y[i][0]);
 			int c = nx && ny
-				? decimal.Parse(x[i]).CompareTo(decimal.Parse(y[i]))
+				? System.Numerics.BigInteger.Parse(x[i]).CompareTo(System.Numerics.BigInteger.Parse(y[i]))
 				: nx != ny ? (nx ? 1 : -1)
 				: string.Compare(x[i], y[i], StringComparison.OrdinalIgnoreCase);
 			if (c != 0)
