@@ -1,0 +1,4 @@
+# Line endings: LF everywhere, in the repository and on disk. Windows' own batch files need CRLF.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
